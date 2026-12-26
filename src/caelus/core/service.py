@@ -796,7 +796,7 @@ class CaelusCoreService:
             prompt = str(item.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError(f"tasks[{idx}].prompt must be a non-empty string.")
-            raw_timeout = item.get("timeout_s", 45.0)
+            raw_timeout = item.get("timeout_s", 90.0)
             if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
                 raise ValueError(f"tasks[{idx}].timeout_s must be a finite number.")
             timeout_s = float(raw_timeout)
@@ -826,6 +826,7 @@ class CaelusCoreService:
             supervisor=self.subagent_supervisor,
             max_concurrency=bounded_conc,
             on_event=_forward_event,
+            user_name=getattr(getattr(self, "cfg", None), "user_name", "") or "",
         )
         parent_tok = getattr(self, "_session_cancel_tokens", {}).get(parent_session_id)
         result = await coord.run(
@@ -2097,7 +2098,8 @@ class CaelusCoreService:
         elif chat_mode == "project":
             parts.append(
                 f"Mode: Project Workspace ({self.cfg.workspace_root}). "
-                "You may use authorized file and coding tools inside this selected project folder."
+                "You may use authorized file and coding tools inside this selected project folder. "
+                "When the user asks for a swarm or parallel agents, call run_swarm to run parallel workers that have workspace file and web_search tools."
             )
         if include_tools:
             parts.append(
@@ -2625,11 +2627,11 @@ class CaelusCoreService:
                             t for t in selected_tools
                             if (t.get("name", "") if isinstance(t, dict) else getattr(t, "name", "")) not in _GENERAL_CHAT_EXCLUDED_TOOLS
                         ]
-                    if chosen_tier == "local":
+                    if chosen_tier == "local" or turn_policy == RoutingPolicy.LOCAL_ONLY:
                         from caelus.companions.roles import cap_tools_for_local_tier
                         selected_tools = cap_tools_for_local_tier(
                             selected_tools,
-                            tier=chosen_tier,
+                            tier="local",
                             task_intent=tool_intent,
                         )
                     turn_tools_kw: Dict[str, Any] = {"tools": selected_tools}

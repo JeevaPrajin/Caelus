@@ -164,7 +164,7 @@ class CompanionSwarmCoordinator:
             task_spec = SubagentTaskSpec(
                 target_role=spec.role_id,
                 objective=spec.prompt,
-                context_slice=system_prompt,
+                context_slice=f"Swarm worker {spec.task_id} ({spec.companion_id}/{spec.role_id}).",
                 companion_id=spec.companion_id,
                 timeout_seconds=spec.timeout_s,
             )

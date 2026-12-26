@@ -430,7 +430,7 @@ class ToolRegistry:
         self.register(ToolCapability(
             name="run_swarm",
             tier=PermissionTier.TIER_1_READ_ONLY,
-            description="Run 1 to 6 specialized worker agents in parallel to complete a multi-part task (such as writing multiple files or researching several topics at once) and return their combined results.",
+            description="Run 1 to 6 parallel worker agents (each with workspace write_file, read_file, and web_search tools) to complete multi-part tasks like writing multiple files or researching several topics at once.",
             parameters_schema={
                 "type": "object",
                 "required": ["tasks"],
