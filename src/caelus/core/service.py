@@ -528,6 +528,13 @@ class CaelusCoreService:
         self._tts_registry: Optional[Any] = None
         self._event_trigger_engine: Optional[Any] = None
 
+    def _get_v2_lock(self) -> threading.Lock:
+        lock = getattr(self, "_v2_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._v2_lock = lock
+        return lock
+
     def register_event_sink(self, sink: Callable[[str, Dict[str, Any]], Any]) -> None:
         """Registers a callback(event_name, data) for unsolicited daemon push events."""
         self._event_sink = sink
@@ -1809,7 +1816,7 @@ class CaelusCoreService:
             except Exception as exc:
                 logger.debug("Tombstone ledger close error: %s", exc)
 
-        with self._v2_lock:
+        with self._get_v2_lock():
             amb_store = self._ambient_store
             self._ambient_store = None
         if amb_store is not None:
@@ -3365,7 +3372,7 @@ class CaelusCoreService:
     def get_voice_status(self) -> Dict[str, Any]:
         """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio), cached 15s."""
         now = time.monotonic()
-        with self._v2_lock:
+        with self._get_v2_lock():
             cached = getattr(self, "_voice_status_cache", None)
             if cached is not None and (now - cached[0]) < 15.0:
                 res = dict(cached[1])
@@ -3389,7 +3396,7 @@ class CaelusCoreService:
             "ptt_active": bool(getattr(self, "_ptt_active", False)),
             "tts": diag,
         }
-        with self._v2_lock:
+        with self._get_v2_lock():
             self._voice_status_cache = (now, dict(res))
         return res
 
@@ -3455,7 +3462,7 @@ class CaelusCoreService:
                     merged[str(k).lower()] = str(v).strip()
             sp.companion_voices = merged
         self._save_config()
-        with self._v2_lock:
+        with self._get_v2_lock():
             self._voice_status_cache = None
 
         vp = getattr(self, "_voice_pipeline", None)
@@ -4137,7 +4144,7 @@ class CaelusCoreService:
 
     def _ensure_ambient_store(self) -> Any:
         """Lazily opens AmbientTimelineStore at data_dir/ambient_timeline.db (thread-safe)."""
-        with self._v2_lock:
+        with self._get_v2_lock():
             if self._ambient_store is None:
                 from caelus.memory.ambient_timeline import AmbientPrivacyFilter, AmbientTimelineStore
 
@@ -4161,11 +4168,11 @@ class CaelusCoreService:
         from dataclasses import asdict
 
         capped_limit = max(1, min(int(limit), 100))
-        with self._v2_lock:
+        with self._get_v2_lock():
             store = self._ambient_store
         if store is None:
             store = self._ensure_ambient_store()
-        with self._v2_lock:
+        with self._get_v2_lock():
             events = store.search(
                 query=query,
                 limit=capped_limit,
@@ -4183,7 +4190,7 @@ class CaelusCoreService:
         from dataclasses import asdict
 
         store = self._ensure_ambient_store()
-        with self._v2_lock:
+        with self._get_v2_lock():
             if self._workflow_miner is None:
                 from caelus.memory.workflow_miner import WorkflowMiner
 
@@ -4198,7 +4205,7 @@ class CaelusCoreService:
 
     def list_tts_providers(self) -> Dict[str, Any]:
         """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
-        with self._v2_lock:
+        with self._get_v2_lock():
             if self._tts_registry is None:
                 from caelus.speech.tts_providers import (
                     BuiltinTTSProvider,
@@ -4231,7 +4238,7 @@ class CaelusCoreService:
         from dataclasses import asdict
         from caelus.automation.event_triggers import EventTriggerEngine, OSEvent
 
-        with self._v2_lock:
+        with self._get_v2_lock():
             if self._event_trigger_engine is None:
                 from caelus.memory.ambient_timeline import AmbientPrivacyFilter
 
