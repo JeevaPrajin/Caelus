@@ -27,12 +27,53 @@ pub struct DaemonBootStatus {
     pub interpreter: Option<String>,
 }
 
+const PENDING_APPROVAL_TTL_SECS: u64 = 300;
+const PENDING_APPROVAL_MAX_CAP: usize = 64;
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn approval_timestamp_secs(item: &serde_json::Value) -> Option<u64> {
+    if let Some(secs) = item.get("_received_at_secs").and_then(|v| v.as_u64()) {
+        return Some(secs);
+    }
+    item.get("created_at_ms")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
+        .map(|ms| ms / 1000)
+}
+
+fn prune_pending_approvals(pending: &mut Vec<serde_json::Value>) {
+    let now = now_epoch_secs();
+    pending.retain(|item| match approval_timestamp_secs(item) {
+        Some(ts) => now.saturating_sub(ts) <= PENDING_APPROVAL_TTL_SECS,
+        None => false,
+    });
+    if pending.len() > PENDING_APPROVAL_MAX_CAP {
+        let excess = pending.len() - PENDING_APPROVAL_MAX_CAP;
+        pending.drain(0..excess);
+    }
+}
+
+fn push_pending_approval(pending: &mut Vec<serde_json::Value>, mut item: serde_json::Value) {
+    if approval_timestamp_secs(&item).is_none() {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("_received_at_secs".to_string(), serde_json::json!(now_epoch_secs()));
+        }
+    }
+    pending.push(item);
+    prune_pending_approvals(pending);
+}
+
 pub struct AppState {
     pub client: Arc<CaelusIpcClient>,
     pub hotkeys: std::sync::Mutex<HotkeyConfig>,
     pub pending_approvals: std::sync::Mutex<Vec<serde_json::Value>>,
     pub daemon_boot: Arc<std::sync::Mutex<DaemonBootStatus>>,
-    pub active_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub active_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     pub ptt_held: Arc<std::sync::atomic::AtomicBool>,
     pub double_esc_abort: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -200,18 +241,24 @@ fn signal_hardware_abort_event() {
 
 fn trigger_emergency_abort(app: &AppHandle) {
     signal_hardware_abort_event();
-    if let Some(ov) = app.get_webview_window("overlay") {
-        let _ = ov.hide();
-    }
-    if let Some(st) = app.try_state::<AppState>() {
-        if let Ok(mut pending) = st.pending_approvals.lock() {
-            pending.clear();
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(ov) = app_ui.get_webview_window("overlay") {
+            let _ = ov.hide();
         }
+    });
+    if let Some(st) = app.try_state::<AppState>() {
+        st.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let active_sids: Vec<String> = st
             .active_sessions
             .lock()
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         let c = Arc::clone(&st.client);
         std::thread::spawn(move || {
             for sid in active_sids {
@@ -253,15 +300,17 @@ fn spawn_double_esc_monitor(app: AppHandle, enabled: Arc<std::sync::atomic::Atom
                             || app
                                 .try_state::<AppState>()
                                 .map(|st| {
-                                    st.active_sessions
+                                    let active_non_empty = !st
+                                        .active_sessions
                                         .lock()
-                                        .map(|s| !s.is_empty())
-                                        .unwrap_or(false)
-                                        || st
-                                            .pending_approvals
-                                            .lock()
-                                            .map(|p| !p.is_empty())
-                                            .unwrap_or(false)
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .is_empty();
+                                    let mut pending = st
+                                        .pending_approvals
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    prune_pending_approvals(&mut pending);
+                                    active_non_empty || !pending.is_empty()
                                 })
                                 .unwrap_or(false);
                         if is_active { 25 } else { 80 }
@@ -289,17 +338,17 @@ fn spawn_double_esc_monitor(app: AppHandle, enabled: Arc<std::sync::atomic::Atom
                                     || app
                                         .try_state::<AppState>()
                                         .map(|st| {
-                                            let active_non_empty = st
+                                            let active_non_empty = !st
                                                 .active_sessions
                                                 .lock()
-                                                .map(|s| !s.is_empty())
-                                                .unwrap_or(false);
-                                            let pending_non_empty = st
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .is_empty();
+                                            let mut pending = st
                                                 .pending_approvals
                                                 .lock()
-                                                .map(|p| !p.is_empty())
-                                                .unwrap_or(false);
-                                            active_non_empty || pending_non_empty
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            prune_pending_approvals(&mut pending);
+                                            active_non_empty || !pending.is_empty()
                                         })
                                         .unwrap_or(false);
                                 if has_active_work {
@@ -515,14 +564,19 @@ async fn set_quarantine_mode(
 }
 
 struct ActiveSessionGuard {
-    sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     session_id: String,
 }
 
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.sessions.lock() {
-            set.remove(&self.session_id);
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.session_id) {
+            if *count <= 1 {
+                map.remove(&self.session_id);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -564,8 +618,9 @@ async fn send_prompt(
     let is_ephemeral = ephemeral.unwrap_or(false);
     let sid_emit = sid.clone();
     let sessions_arc = Arc::clone(&state.active_sessions);
-    if let Ok(mut set) = sessions_arc.lock() {
-        set.insert(sid.clone());
+    {
+        let mut map = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(sid.clone()).or_insert(0) += 1;
     }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ActiveSessionGuard {
@@ -810,7 +865,7 @@ async fn run_companion_swarm(
     if let Some(mc) = max_concurrency {
         params["max_concurrency"] = serde_json::json!(mc.clamp(1, 4));
     }
-    call_daemon_rpc(&state, "caelus.run_swarm", params, 180).await
+    call_daemon_rpc(&state, "caelus.run_swarm", params, 190).await
 }
 
 #[tauri::command]
@@ -1536,7 +1591,7 @@ fn connect_ollama_tcp(host: &str, port: u16, timeout_ms: u64) -> Result<std::net
 
 #[tauri::command]
 fn get_daemon_diagnostics(state: State<'_, AppState>) -> Result<DaemonBootStatus, String> {
-    let mut st = state.daemon_boot.lock().unwrap().clone();
+    let mut st = state.daemon_boot.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if state.client.probe_pipe_exists() {
         st.status = "connected".to_string();
         st.error = None;
@@ -1826,14 +1881,14 @@ fn save_hotkeys_to_config(cfg: &HotkeyConfig) {
 
 #[tauri::command]
 fn get_hotkeys(state: State<'_, AppState>) -> HotkeyConfig {
-    state.hotkeys.lock().unwrap().clone()
+    state.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[tauri::command]
 fn set_summon_hotkey(app: AppHandle, state: State<'_, AppState>, hotkey: String) -> Result<HotkeyConfig, String> {
     let clean = hotkey.trim().to_lowercase();
     let new_sc = clean.parse::<Shortcut>().map_err(|e| format!("Invalid shortcut '{clean}': {e}"))?;
-    let mut guard = state.hotkeys.lock().unwrap();
+    let mut guard = state.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(old_sc) = guard.summon_hotkey.parse::<Shortcut>() {
         let _ = app.global_shortcut().unregister(old_sc);
     }
@@ -1849,7 +1904,7 @@ fn set_summon_hotkey(app: AppHandle, state: State<'_, AppState>, hotkey: String)
 fn set_cycle_hotkey(app: AppHandle, state: State<'_, AppState>, hotkey: String) -> Result<HotkeyConfig, String> {
     let clean = hotkey.trim().to_lowercase();
     let new_sc = clean.parse::<Shortcut>().map_err(|e| format!("Invalid shortcut '{clean}': {e}"))?;
-    let mut guard = state.hotkeys.lock().unwrap();
+    let mut guard = state.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(old_sc) = guard.cycle_hotkey.parse::<Shortcut>() {
         let _ = app.global_shortcut().unregister(old_sc);
     }
@@ -1863,11 +1918,12 @@ fn set_cycle_hotkey(app: AppHandle, state: State<'_, AppState>, hotkey: String) 
 
 #[tauri::command]
 fn get_pending_approvals(state: State<'_, AppState>) -> Vec<serde_json::Value> {
-    state
+    let mut pending = state
         .pending_approvals
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_pending_approvals(&mut pending);
+    pending.clone()
 }
 
 #[tauri::command]
@@ -2099,7 +2155,7 @@ fn validate_daemon_candidate(exe: &std::path::Path) -> bool {
 
 fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::sync::Mutex<DaemonBootStatus>>) {
     if client.probe_pipe_exists() {
-        let mut st = boot_state.lock().unwrap();
+        let mut st = boot_state.lock().unwrap_or_else(|e| e.into_inner());
         st.status = "connected".to_string();
         st.error = None;
         return;
@@ -2132,7 +2188,7 @@ fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::s
                 let pid = child.id();
                 let interp = exe.to_string_lossy().to_string();
                 {
-                    let mut st = boot_state.lock().unwrap();
+                    let mut st = boot_state.lock().unwrap_or_else(|e| e.into_inner());
                     st.status = "booting".to_string();
                     st.error = None;
                     st.pid = Some(pid);
@@ -2144,7 +2200,7 @@ fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::s
                 std::thread::spawn(move || {
                     for _ in 0..60 {
                         if client_ref.probe_pipe_exists() {
-                            let mut st = boot_ref.lock().unwrap();
+                            let mut st = boot_ref.lock().unwrap_or_else(|e| e.into_inner());
                             st.status = "connected".to_string();
                             st.error = None;
                             return;
@@ -2154,7 +2210,7 @@ fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::s
                                 .ok()
                                 .map(|s| s.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
                                 .unwrap_or_default();
-                            let mut st = boot_ref.lock().unwrap();
+                            let mut st = boot_ref.lock().unwrap_or_else(|e| e.into_inner());
                             st.status = "boot_error".to_string();
                             st.error = Some(format!(
                                 "Daemon exited during startup ({}). {}",
@@ -2165,7 +2221,7 @@ fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::s
                         }
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     }
-                    let mut st = boot_ref.lock().unwrap();
+                    let mut st = boot_ref.lock().unwrap_or_else(|e| e.into_inner());
                     if st.status == "booting" {
                         st.status = "boot_error".to_string();
                         st.error = Some("Daemon startup timed out after 15s waiting for Named Pipe.".to_string());
@@ -2174,7 +2230,7 @@ fn spawn_daemon_if_absent(client: &Arc<CaelusIpcClient>, boot_state: &Arc<std::s
                 return;
             }
         }
-        let mut st = boot_state.lock().unwrap();
+        let mut st = boot_state.lock().unwrap_or_else(|e| e.into_inner());
         st.status = "boot_error".to_string();
         st.error = Some("No valid CAELUS daemon executable or Python environment found.".to_string());
     }
@@ -2284,6 +2340,75 @@ async fn export_memories(state: State<'_, AppState>) -> Result<serde_json::Value
     call_daemon_rpc(&state, "caelus.export_memories", serde_json::json!({}), 30).await
 }
 
+#[tauri::command]
+async fn query_ambient(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    limit: Option<u32>,
+    app_filter: Option<String>,
+    since_hours: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    call_daemon_rpc(
+        &state,
+        "caelus.query_ambient",
+        serde_json::json!({
+            "query": query.unwrap_or_default(),
+            "limit": limit.unwrap_or(10),
+            "app_filter": app_filter,
+            "since_hours": since_hours,
+        }),
+        15,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn discover_workflows(
+    state: State<'_, AppState>,
+    min_occurrences: Option<u32>,
+    since_hours: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    call_daemon_rpc(
+        &state,
+        "caelus.discover_workflows",
+        serde_json::json!({
+            "min_occurrences": min_occurrences.unwrap_or(3),
+            "since_hours": since_hours.unwrap_or(168.0),
+        }),
+        30,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn list_tts_providers(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    call_daemon_rpc(&state, "caelus.list_tts_providers", serde_json::json!({}), 10).await
+}
+
+#[tauri::command]
+async fn evaluate_os_event(
+    state: State<'_, AppState>,
+    kind: String,
+    source_app: String,
+    window_title: Option<String>,
+    summary: Option<String>,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    call_daemon_rpc(
+        &state,
+        "caelus.evaluate_os_event",
+        serde_json::json!({
+            "kind": kind,
+            "source_app": source_app,
+            "window_title": window_title.unwrap_or_default(),
+            "summary": summary.unwrap_or_default(),
+            "payload": payload,
+        }),
+        15,
+    )
+    .await
+}
+
 pub fn run() {
     let client = Arc::new(CaelusIpcClient::new(None));
     let daemon_boot = Arc::new(std::sync::Mutex::new(DaemonBootStatus {
@@ -2308,7 +2433,7 @@ pub fn run() {
         hotkeys: std::sync::Mutex::new(initial_hotkeys.clone()),
         pending_approvals: std::sync::Mutex::new(Vec::new()),
         daemon_boot,
-        active_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        active_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         ptt_held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         double_esc_abort: Arc::new(std::sync::atomic::AtomicBool::new(load_double_esc_abort())),
     };
@@ -2377,7 +2502,7 @@ pub fn run() {
         .setup(|app| {
             let hk = app
                 .try_state::<AppState>()
-                .map(|st| st.hotkeys.lock().unwrap().clone())
+                .map(|st| st.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .unwrap_or_else(load_saved_hotkeys);
 
             // Register user-selected summon hotkey (+ ctrl+shift+c fallback if ctrl+space conflicts with Windows IME)
@@ -2486,9 +2611,11 @@ pub fn run() {
                         match frame.frame_type {
                             ipc::FrameType::ApprovalRequest => {
                                 if let Some(st) = app_handle_push.try_state::<AppState>() {
-                                    if let Ok(mut pending) = st.pending_approvals.lock() {
-                                        pending.push(json_val.clone());
-                                    }
+                                    let mut pending = st
+                                        .pending_approvals
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    push_pending_approval(&mut pending, json_val.clone());
                                 }
                                 let app_ui = app_handle_push.clone();
                                 let json_ui = json_val.clone();
@@ -2760,6 +2887,10 @@ pub fn run() {
             query_memory,
             delete_memory,
             export_memories,
+            query_ambient,
+            discover_workflows,
+            list_tts_providers,
+            evaluate_os_event,
             export_diagnostics,
             trigger_ptt,
             voice_ptt_start,

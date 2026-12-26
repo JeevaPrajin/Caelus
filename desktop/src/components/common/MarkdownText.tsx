@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { parseInlineTokens, parseMarkdownBlocks } from "./markdownParser";
 
 interface MarkdownTextProps {
@@ -50,8 +50,8 @@ const renderInline = (text: string, keyPrefix: string): React.ReactNode[] =>
   });
 
 /** Safe Markdown renderer using React elements only (zero dangerouslySetInnerHTML / raw HTML). */
-export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, compact = false }) => {
-  const blocks = parseMarkdownBlocks(content);
+export const MarkdownText: React.FC<MarkdownTextProps> = React.memo(({ content, compact = false }) => {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
   if (blocks.length === 0) return null;
   const gap = compact ? "4px" : "8px";
 
@@ -141,4 +141,5 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, compact = f
       })}
     </div>
   );
-};
+});
+MarkdownText.displayName = "MarkdownText";

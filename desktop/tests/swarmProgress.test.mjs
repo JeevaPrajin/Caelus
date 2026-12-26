@@ -26,7 +26,7 @@ function loadSwarmReducer() {
   return mod.exports;
 }
 
-const { INITIAL_SWARM_STATE, applySwarmProgressEvent, dismissSwarmState } = loadSwarmReducer();
+const { INITIAL_SWARM_STATE, MAX_TRACKED_WORKERS, applySwarmProgressEvent, dismissSwarmState } = loadSwarmReducer();
 
 test("swarm_started initializes active swarm state and clears prior workers", () => {
   const started = applySwarmProgressEvent(INITIAL_SWARM_STATE, {
@@ -166,4 +166,62 @@ test("ignores malformed events and stale events from another swarm", () => {
   });
   assert.equal(stale, state);
   assert.deepEqual(stale.workers, {});
+});
+
+test("ignores prototype keys in event_type and prevents task_id/companion_id prototype corruption or cap bypass", () => {
+  let state = applySwarmProgressEvent(INITIAL_SWARM_STATE, {
+    event_type: "swarm_started",
+    swarm_id: "swarm-proto",
+  });
+  for (const protoEvent of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+    assert.equal(
+      applySwarmProgressEvent(state, {
+        event_type: protoEvent,
+        swarm_id: "swarm-proto",
+        task_id: `bad_${protoEvent}`,
+      }),
+      state,
+    );
+  }
+
+  for (let i = 0; i < MAX_TRACKED_WORKERS; i += 1) {
+    state = applySwarmProgressEvent(state, {
+      event_type: "worker_started",
+      swarm_id: "swarm-proto",
+      task_id: `t_${i}`,
+      companion_id: "satura",
+      role_id: "architect",
+    });
+  }
+  assert.equal(Object.keys(state.workers).length, MAX_TRACKED_WORKERS);
+
+  // Prototype property names must NOT bypass MAX_TRACKED_WORKERS via `in` lookup
+  for (const protoTask of ["constructor", "toString", "valueOf"]) {
+    state = applySwarmProgressEvent(state, {
+      event_type: "worker_started",
+      swarm_id: "swarm-proto",
+      task_id: protoTask,
+      companion_id: "constructor",
+      role_id: "toString",
+    });
+    assert.equal(Object.hasOwn(state.workers, protoTask), false);
+  }
+  assert.equal(Object.keys(state.workers).length, MAX_TRACKED_WORKERS);
+
+  // When capacity allows, prototype keys as task_id/companion_id stay own plain data objects
+  let fresh = applySwarmProgressEvent(INITIAL_SWARM_STATE, {
+    event_type: "swarm_started",
+    swarm_id: "swarm-proto-2",
+  });
+  fresh = applySwarmProgressEvent(fresh, {
+    event_type: "worker_started",
+    swarm_id: "swarm-proto-2",
+    task_id: "toString",
+    companion_id: "constructor",
+    role_id: "advisor",
+  });
+  assert.equal(Object.hasOwn(fresh.workers, "toString"), true);
+  assert.equal(fresh.workers.toString.status, "running");
+  assert.equal(fresh.workers.toString.companion_id, "constructor");
+  assert.equal(fresh.workers.toString.role_id, "advisor");
 });

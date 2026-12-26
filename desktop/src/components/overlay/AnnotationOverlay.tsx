@@ -48,6 +48,9 @@ const VIEWPORT_PAD = 12;
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, value));
 
+const isFiniteCoord = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
 const formatStepBadge = (payload: GuideOverlayPayload): string | null => {
   const rawStep = payload.step;
   if (typeof rawStep === "number" && Number.isFinite(rawStep) && rawStep >= 1) {
@@ -117,54 +120,58 @@ export const AnnotationOverlay: React.FC = () => {
     const unlisteners: (() => void)[] = [];
 
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/event").then(async ({ listen }) => {
-        const u1 = await listen<GhostTarget>("caelus://overlay-annotate", (e) => {
-          if (e.payload && typeof e.payload.x === "number" && typeof e.payload.y === "number") {
+      import("@tauri-apps/api/event")
+        .then(async ({ listen }) => {
+          const u1 = await listen<GhostTarget>("caelus://overlay-annotate", (e) => {
+            if (e.payload && isFiniteCoord(e.payload.x) && isFiniteCoord(e.payload.y)) {
+              seq += 1;
+              setOverlay({
+                kind: "approval",
+                seq,
+                tool: e.payload.tool,
+                x: e.payload.x,
+                y: e.payload.y,
+              });
+            }
+          });
+          if (cancelled) { u1(); return; }
+          unlisteners.push(u1);
+
+          const uGuide = await listen<GuideOverlayPayload>("caelus://overlay-guide", (e) => {
+            const p = e.payload || {};
+            const tool = p.tool || "";
+            const label = p.label || tool || "Next step";
             seq += 1;
             setOverlay({
-              kind: "approval",
+              kind: "guide",
               seq,
-              tool: e.payload.tool,
-              x: e.payload.x,
-              y: e.payload.y,
+              tool,
+              label,
+              stepBadge: formatStepBadge(p),
+              x: isFiniteCoord(p.x) ? p.x : null,
+              y: isFiniteCoord(p.y) ? p.y : null,
+              end_x: isFiniteCoord(p.end_x) ? p.end_x : null,
+              end_y: isFiniteCoord(p.end_y) ? p.end_y : null,
             });
-          }
-        });
-        if (cancelled) { u1(); return; }
-        unlisteners.push(u1);
-
-        const uGuide = await listen<GuideOverlayPayload>("caelus://overlay-guide", (e) => {
-          const p = e.payload || {};
-          const tool = p.tool || "";
-          const label = p.label || tool || "Next step";
-          seq += 1;
-          setOverlay({
-            kind: "guide",
-            seq,
-            tool,
-            label,
-            stepBadge: formatStepBadge(p),
-            x: typeof p.x === "number" ? p.x : null,
-            y: typeof p.y === "number" ? p.y : null,
-            end_x: typeof p.end_x === "number" ? p.end_x : null,
-            end_y: typeof p.end_y === "number" ? p.end_y : null,
           });
+          if (cancelled) { uGuide(); return; }
+          unlisteners.push(uGuide);
+
+          const clear = () => {
+            setOverlay(null);
+            hideNativeOverlay();
+          };
+          const u2 = await listen("caelus://approval-resolved", clear);
+          if (cancelled) { u2(); return; }
+          unlisteners.push(u2);
+
+          const u3 = await listen("caelus://emergency-abort", clear);
+          if (cancelled) { u3(); return; }
+          unlisteners.push(u3);
+        })
+        .catch((e) => {
+          console.warn("[AnnotationOverlay] Event listener registration failed:", e);
         });
-        if (cancelled) { uGuide(); return; }
-        unlisteners.push(uGuide);
-
-        const clear = () => {
-          setOverlay(null);
-          hideNativeOverlay();
-        };
-        const u2 = await listen("caelus://approval-resolved", clear);
-        if (cancelled) { u2(); return; }
-        unlisteners.push(u2);
-
-        const u3 = await listen("caelus://emergency-abort", clear);
-        if (cancelled) { u3(); return; }
-        unlisteners.push(u3);
-      });
     }
 
     return () => {
@@ -185,14 +192,14 @@ export const AnnotationOverlay: React.FC = () => {
 
   if (!overlay) return null;
 
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
   const vw = window.innerWidth || 1920;
   const vh = window.innerHeight || 1080;
   const ttlMs = overlay.kind === "guide" ? GUIDE_TTL_MS : APPROVAL_TTL_MS;
 
   if (overlay.kind === "approval") {
-    const cssX = clamp(Math.round(overlay.x / dpr), TARGET_RADIUS + 4, vw - TARGET_RADIUS - 4);
-    const cssY = clamp(Math.round(overlay.y / dpr), TARGET_RADIUS + 4, vh - TARGET_RADIUS - 4);
+    const cssX = clamp(Math.round(overlay.x / dpr), TARGET_RADIUS + 4, Math.max(TARGET_RADIUS + 4, vw - TARGET_RADIUS - 4));
+    const cssY = clamp(Math.round(overlay.y / dpr), TARGET_RADIUS + 4, Math.max(TARGET_RADIUS + 4, vh - TARGET_RADIUS - 4));
     const pillLeft = clamp(cssX + 24, VIEWPORT_PAD, Math.max(VIEWPORT_PAD, vw - 268));
     const pillTop = clamp(cssY - 12, VIEWPORT_PAD, Math.max(VIEWPORT_PAD, vh - 40));
     return (
@@ -245,7 +252,7 @@ export const AnnotationOverlay: React.FC = () => {
     );
   }
 
-  const hasCoords = typeof overlay.x === "number" && typeof overlay.y === "number";
+  const hasCoords = isFiniteCoord(overlay.x) && isFiniteCoord(overlay.y);
   if (!hasCoords) {
     return (
       <div
@@ -317,9 +324,9 @@ export const AnnotationOverlay: React.FC = () => {
 
   const cssX = clamp(Math.round((overlay.x as number) / dpr), TARGET_RADIUS + VIEWPORT_PAD, Math.max(TARGET_RADIUS + VIEWPORT_PAD, vw - TARGET_RADIUS - VIEWPORT_PAD));
   const cssY = clamp(Math.round((overlay.y as number) / dpr), TARGET_RADIUS + VIEWPORT_PAD, Math.max(TARGET_RADIUS + VIEWPORT_PAD, vh - TARGET_RADIUS - VIEWPORT_PAD));
-  const hasEnd = typeof overlay.end_x === "number" && typeof overlay.end_y === "number";
-  const endCssX = hasEnd ? clamp(Math.round((overlay.end_x as number) / dpr), VIEWPORT_PAD, vw - VIEWPORT_PAD) : cssX;
-  const endCssY = hasEnd ? clamp(Math.round((overlay.end_y as number) / dpr), VIEWPORT_PAD, vh - VIEWPORT_PAD) : cssY;
+  const hasEnd = isFiniteCoord(overlay.end_x) && isFiniteCoord(overlay.end_y);
+  const endCssX = hasEnd ? clamp(Math.round((overlay.end_x as number) / dpr), VIEWPORT_PAD, Math.max(VIEWPORT_PAD, vw - VIEWPORT_PAD)) : cssX;
+  const endCssY = hasEnd ? clamp(Math.round((overlay.end_y as number) / dpr), VIEWPORT_PAD, Math.max(VIEWPORT_PAD, vh - VIEWPORT_PAD)) : cssY;
 
   const preferLeft = cssX > vw - PILL_MAX_WIDTH - 76;
   const rawPillLeft = preferLeft ? cssX - PILL_MAX_WIDTH - 48 : cssX + 48;

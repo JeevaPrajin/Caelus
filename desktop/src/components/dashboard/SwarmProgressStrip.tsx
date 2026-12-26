@@ -33,6 +33,9 @@ export interface SwarmProgressState {
 
 export const MAX_TRACKED_WORKERS = 16;
 
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+
 export const INITIAL_SWARM_STATE: SwarmProgressState = {
   swarmId: null,
   active: false,
@@ -68,10 +71,10 @@ function upsertWorker(
 ): Record<string, SwarmWorkerState> {
   const taskId = String(event.task_id || "").trim();
   if (!taskId) return workers;
-  if (!(taskId in workers) && Object.keys(workers).length >= MAX_TRACKED_WORKERS) {
+  if (!hasOwn(workers, taskId) && Object.keys(workers).length >= MAX_TRACKED_WORKERS) {
     return workers;
   }
-  const prev = workers[taskId];
+  const prev = hasOwn(workers, taskId) ? workers[taskId] : undefined;
   return {
     ...workers,
     [taskId]: {
@@ -115,7 +118,7 @@ export function applySwarmProgressEvent(
     worker_timeout: "timeout",
   };
 
-  if (evType in workerStatusMap) {
+  if (hasOwn(workerStatusMap, evType)) {
     const nextWorkers = upsertWorker(state.workers, event, workerStatusMap[evType]);
     const counts = recountWorkers(nextWorkers);
     return {
@@ -211,11 +214,15 @@ export const SwarmProgressStrip: React.FC<SwarmProgressStripProps> = ({ state, o
         </span>
 
         {workers.map((w) => {
-          const meta = COMPANION_META[w.companion_id] || {
-            label: w.companion_id.charAt(0).toUpperCase() + w.companion_id.slice(1),
-            color: "#94a3b8",
-          };
-          const st = STATUS_STYLE[w.status] || STATUS_STYLE.queued;
+          const meta = hasOwn(COMPANION_META, w.companion_id)
+            ? COMPANION_META[w.companion_id]
+            : {
+                label: w.companion_id.charAt(0).toUpperCase() + w.companion_id.slice(1),
+                color: "#94a3b8",
+              };
+          const st = hasOwn(STATUS_STYLE, w.status)
+            ? STATUS_STYLE[w.status]
+            : STATUS_STYLE.queued;
           return (
             <div
               key={w.task_id}
