@@ -42,6 +42,11 @@ class SpeechConfig(BaseModel):
     tts_voice: str = Field(default="af_heart", description="Default voice identifier for Kokoro TTS (e.g. af_heart, am_adam)")
     tts_speed: float = Field(default=1.0, description="Speech playback speed multiplier")
     tts_sample_rate: int = Field(default=24000, description="Audio sample rate (24000 Hz for Kokoro, 22050 Hz for Piper)")
+    tts_provider: str = Field(default="builtin", description="Active TTS provider: builtin, piper, or cosyvoice")
+    piper_binary_path: str = Field(default="piper", description="Path or executable name for optional Piper CLI binary")
+    piper_model_path: str = Field(default="", description="Path to optional Piper .onnx voice model file")
+    cosyvoice_host: str = Field(default="127.0.0.1", description="Loopback host for optional local CosyVoice server")
+    cosyvoice_port: int = Field(default=50000, description="TCP port for optional local CosyVoice server")
     input_device: Optional[int] = Field(default=None, description="Optional sounddevice input device index (None = system default)")
     output_device: Optional[int] = Field(default=None, description="Optional sounddevice output device index (None = system default)")
     companion_voices: dict[str, str] = Field(

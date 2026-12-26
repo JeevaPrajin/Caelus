@@ -55,6 +55,54 @@ from caelus.types import ChatMessage, Role
 logger = logging.getLogger(__name__)
 _MAX_SESSION_SNAPSHOTS = 64
 _MAX_BG_EXTRACT_TASKS = 16
+_VALID_TTS_PROVIDERS: Tuple[str, ...] = ("builtin", "piper", "cosyvoice")
+_LOOPBACK_TTS_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_tts_provider(raw: Any) -> str:
+    val = str(raw or "builtin").strip().lower()
+    return val if val in _VALID_TTS_PROVIDERS else "builtin"
+
+
+def _normalize_loopback_host(raw: Any) -> str:
+    host = str(raw or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
+
+
+def _decode_wav_to_int16(wav_bytes: bytes) -> tuple[bytes, int]:
+    """Decode 16-bit PCM mono/stereo WAV bytes into mono int16 PCM and sample rate."""
+    import array
+    import io
+    import wave
+
+    if not wav_bytes:
+        raise ValueError("Empty WAV audio payload.")
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Invalid WAV audio payload: {exc}") from exc
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit (expected 16-bit PCM).")
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
+    if nchannels == 1:
+        return frames, int(sample_rate)
+    if nchannels == 2:
+        samples = array.array("h")
+        samples.frombytes(frames)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        mono = array.array("h", ((samples[i] + samples[i + 1]) // 2 for i in range(0, len(samples) - 1, 2)))
+        if sys.byteorder != "little":
+            mono.byteswap()
+        return mono.tobytes(), int(sample_rate)
+    raise ValueError(f"Unsupported WAV channel count: {nchannels} (expected mono or stereo).")
 _ACTIVE_TURN_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_ACTIVE_TURN_SESSION_ID",
     default=None,
@@ -3425,11 +3473,24 @@ class CaelusCoreService:
         from caelus.speech.stt import WHISPER_DEVICES, WHISPER_MODEL_SIZES, is_cuda_available, is_whisper_model_cached
         sp = self.cfg.speech
         model_size = getattr(sp, "stt_model_size", "base")
+        raw_cosy_port = getattr(sp, "cosyvoice_port", 50000)
+        try:
+            cosy_port = int(raw_cosy_port) if raw_cosy_port is not None and not isinstance(raw_cosy_port, bool) else 50000
+        except (TypeError, ValueError):
+            cosy_port = 50000
+        if not (1 <= cosy_port <= 65535):
+            cosy_port = 50000
         return {
             "input_device": getattr(sp, "input_device", None),
             "output_device": getattr(sp, "output_device", None),
             "tts_voice": getattr(sp, "tts_voice", "af_heart"),
             "tts_speed": float(getattr(sp, "tts_speed", 1.0)),
+            "tts_provider": _normalize_tts_provider(getattr(sp, "tts_provider", "builtin")),
+            "tts_providers": list(_VALID_TTS_PROVIDERS),
+            "piper_binary_path": str(getattr(sp, "piper_binary_path", "piper") or "piper"),
+            "piper_model_path": str(getattr(sp, "piper_model_path", "") or ""),
+            "cosyvoice_host": str(getattr(sp, "cosyvoice_host", "127.0.0.1") or "127.0.0.1"),
+            "cosyvoice_port": cosy_port,
             "stt_model_size": model_size,
             "stt_device": getattr(sp, "stt_device", "cpu"),
             "stt_model_cached": is_whisper_model_cached(model_size),
@@ -3446,6 +3507,39 @@ class CaelusCoreService:
         dev = str(updates.get("stt_device") or "").strip().lower()
         if dev and dev not in ("cpu", "cuda"):
             raise ValueError(f"Unsupported stt_device '{dev}' (expected cpu or cuda)")
+
+        tts_provider_val: Optional[str] = None
+        raw_provider = updates.get("tts_provider")
+        if raw_provider is not None and str(raw_provider).strip() != "":
+            tts_provider_val = str(raw_provider).strip().lower()
+            if tts_provider_val not in _VALID_TTS_PROVIDERS:
+                raise ValueError(
+                    f"Unsupported tts_provider '{tts_provider_val}' (expected one of {', '.join(_VALID_TTS_PROVIDERS)})"
+                )
+
+        cosy_host_val: Optional[str] = None
+        if "cosyvoice_host" in updates and updates["cosyvoice_host"] is not None:
+            raw_host = str(updates["cosyvoice_host"]).strip()
+            if raw_host:
+                norm_host = _normalize_loopback_host(raw_host)
+                if norm_host not in _LOOPBACK_TTS_HOSTS:
+                    raise ValueError(
+                        f"CosyVoice host '{raw_host}' must be loopback (127.0.0.1, localhost, or ::1)"
+                    )
+                cosy_host_val = norm_host
+
+        cosy_port_val: Optional[int] = None
+        if "cosyvoice_port" in updates and updates["cosyvoice_port"] is not None:
+            raw_port = updates["cosyvoice_port"]
+            if isinstance(raw_port, bool):
+                raise ValueError(f"Invalid cosyvoice_port '{raw_port}'")
+            try:
+                cosy_port_val = int(raw_port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid cosyvoice_port '{raw_port}'") from exc
+            if not (1 <= cosy_port_val <= 65535):
+                raise ValueError(f"cosyvoice_port out of range: {cosy_port_val} (expected 1..65535)")
+
         if "input_device" in updates:
             val = updates["input_device"]
             sp.input_device = None if val in (None, "", -1) else int(val)
@@ -3456,6 +3550,16 @@ class CaelusCoreService:
             sp.tts_voice = str(updates["tts_voice"]).strip()
         if "tts_speed" in updates and updates["tts_speed"] is not None:
             sp.tts_speed = max(0.5, min(2.0, float(updates["tts_speed"])))
+        if tts_provider_val is not None:
+            sp.tts_provider = tts_provider_val
+        if "piper_binary_path" in updates:
+            sp.piper_binary_path = str(updates["piper_binary_path"] or "").strip() or "piper"
+        if "piper_model_path" in updates:
+            sp.piper_model_path = str(updates["piper_model_path"] or "").strip()
+        if cosy_host_val is not None:
+            sp.cosyvoice_host = cosy_host_val
+        if cosy_port_val is not None:
+            sp.cosyvoice_port = cosy_port_val
         if "stt_model_size" in updates and updates["stt_model_size"]:
             sp.stt_model_size = str(updates["stt_model_size"]).strip()
         if dev:
@@ -3469,6 +3573,7 @@ class CaelusCoreService:
         self._save_config()
         with self._get_v2_lock():
             self._voice_status_cache = None
+            self._tts_registry = None
 
         vp = getattr(self, "_voice_pipeline", None)
         if vp is not None:
@@ -3499,9 +3604,47 @@ class CaelusCoreService:
         """Synthesizes and plays a short test phrase on the configured output device."""
         from caelus.speech.tts import TextToSpeech
         sp = self.cfg.speech
+        phrase = text or "Hello, this is a Caelus voice test."
         use_voice = (voice or sp.tts_voice or "af_heart").strip()
         use_speed = float(speed if speed is not None else sp.tts_speed)
         use_dev = output_device if output_device is not None else getattr(sp, "output_device", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        t0 = time.perf_counter()
+        fallback_used = False
+        fallback_detail = ""
+
+        if active_provider != "builtin":
+            registry = self._ensure_tts_registry()
+            provider = registry.get_provider(active_provider)
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
+            if provider is not None and provider.is_available():
+                try:
+                    synth_res = await asyncio.to_thread(provider.synthesize, phrase, synth_voice, use_speed)
+                    pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                    if pcm_bytes:
+                        import numpy as np
+                        import sounddevice as sd
+                        arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                        await asyncio.to_thread(sd.play, arr, samplerate=sample_rate, device=use_dev, blocking=True)
+                    return {
+                        "ok": True,
+                        "voice": use_voice,
+                        "speed": use_speed,
+                        "output_device": use_dev,
+                        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "provider_used": active_provider,
+                        "fallback_used": False,
+                        "detail": "",
+                    }
+                except Exception as exc:
+                    fallback_used = True
+                    fallback_detail = f"TTS provider '{active_provider}' failed ({exc}); fell back to built-in TTS."
+                    logger.warning(fallback_detail)
+            else:
+                fallback_used = True
+                fallback_detail = f"TTS provider '{active_provider}' is not available; fell back to built-in TTS."
+                logger.warning(fallback_detail)
+
         tts = TextToSpeech(
             voice=use_voice,
             speed=use_speed,
@@ -3509,9 +3652,8 @@ class CaelusCoreService:
             model_path=getattr(sp, "tts_model_path", None),
             voices_path=getattr(sp, "tts_voices_path", None),
         )
-        t0 = time.perf_counter()
         chunks: List[bytes] = []
-        async for ch in tts.synthesize_stream(text or "Hello, this is a Caelus voice test."):
+        async for ch in tts.synthesize_stream(phrase):
             if ch:
                 chunks.append(ch)
         audio_bytes = b"".join(chunks)
@@ -3526,6 +3668,9 @@ class CaelusCoreService:
             "speed": use_speed,
             "output_device": use_dev,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "provider_used": "builtin",
+            "fallback_used": fallback_used,
+            "detail": fallback_detail,
         }
 
     async def _run_ptt_capture(self, session_id: str) -> None:
@@ -3867,6 +4012,36 @@ class CaelusCoreService:
         clean = (text or "").strip()
         if not clean:
             return {"spoken": False}
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        if active_provider != "builtin":
+            registry = self._ensure_tts_registry()
+            provider = registry.get_provider(active_provider)
+            use_voice = str(getattr(sp, "tts_voice", "") or "").strip()
+            use_speed = float(getattr(sp, "tts_speed", 1.0))
+            use_dev = getattr(sp, "output_device", None)
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
+            if provider is not None and provider.is_available():
+                try:
+                    synth_res = await asyncio.to_thread(provider.synthesize, clean, synth_voice, use_speed)
+                    pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                    if pcm_bytes:
+                        import numpy as np
+                        import sounddevice as sd
+                        arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                        await asyncio.to_thread(sd.play, arr, samplerate=sample_rate, device=use_dev, blocking=True)
+                    return {"spoken": True, "provider_used": active_provider, "fallback_used": False}
+                except Exception as exc:
+                    logger.warning(
+                        "TTS provider '%s' failed in voice_speak (%s); falling back to built-in TTS.",
+                        active_provider,
+                        exc,
+                    )
+            else:
+                logger.warning(
+                    "TTS provider '%s' unavailable in voice_speak; falling back to built-in TTS.",
+                    active_provider,
+                )
         vp = self._ensure_voice_pipeline()
         async for chunk in vp.tts.synthesize_stream(clean):
             if chunk:
@@ -4208,10 +4383,10 @@ class CaelusCoreService:
         )
         return {"suggestions": [asdict(s) for s in suggestions], "count": len(suggestions)}
 
-    def list_tts_providers(self) -> Dict[str, Any]:
-        """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
+    def _ensure_tts_registry(self) -> Any:
+        """Lazily builds and caches TTSProviderRegistry using dedicated SpeechConfig fields."""
         with self._get_v2_lock():
-            if self._tts_registry is None:
+            if getattr(self, "_tts_registry", None) is None:
                 from caelus.speech.tts_providers import (
                     BuiltinTTSProvider,
                     CosyVoiceTTSProvider,
@@ -4220,16 +4395,39 @@ class CaelusCoreService:
                 )
 
                 sp = getattr(self.cfg, "speech", None)
-                piper_model = str(getattr(sp, "tts_model_path", None) or "")
+                piper_bin = str(getattr(sp, "piper_binary_path", "piper") or "piper")
+                piper_model = str(getattr(sp, "piper_model_path", "") or "")
+                raw_host = str(getattr(sp, "cosyvoice_host", "127.0.0.1") or "127.0.0.1")
+                raw_port = getattr(sp, "cosyvoice_port", 50000)
+                try:
+                    cosy_port = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 50000
+                    cosy_provider = CosyVoiceTTSProvider(host=raw_host, port=cosy_port)
+                except Exception as exc:
+                    logger.warning(
+                        "Invalid CosyVoice config (%r:%r): %s; using loopback defaults.",
+                        raw_host,
+                        raw_port,
+                        exc,
+                    )
+                    cosy_provider = CosyVoiceTTSProvider()
                 self._tts_registry = TTSProviderRegistry(
                     providers=[
                         BuiltinTTSProvider(),
-                        PiperTTSProvider(model_path=piper_model),
-                        CosyVoiceTTSProvider(),
+                        PiperTTSProvider(binary_path=piper_bin, model_path=piper_model),
+                        cosy_provider,
                     ]
                 )
-            registry = self._tts_registry
-        return {"providers": registry.list_providers()}
+            return self._tts_registry
+
+    def list_tts_providers(self) -> Dict[str, Any]:
+        """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
+        registry = self._ensure_tts_registry()
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        return {
+            "providers": registry.list_providers(),
+            "active_provider": active_provider,
+        }
 
     def evaluate_os_event(
         self,
