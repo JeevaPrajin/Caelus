@@ -4,6 +4,7 @@ import { Sidebar, DashboardRoute } from "./components/dashboard/Sidebar";
 import { Header, TelemetrySnapshot } from "./components/dashboard/Header";
 import { ConversationPage, ChatMessage, ChatThread, ToolTraceEntry } from "./components/dashboard/pages/ConversationPage";
 import { fetchWorkspaceFiles } from "./utils/fileIndex";
+import { SwarmTaskPayload, formatSwarmResultMarkdown } from "./utils/swarmCommand";
 import type { ShadowRuleItem } from "./components/dashboard/pages/ObservatoryPage";
 import type { SpecialistRoleId } from "./components/dashboard/pages/AgentsPage";
 import type { SettingsCategory } from "./components/dashboard/pages/SettingsPage";
@@ -1137,6 +1138,7 @@ export default function App() {
     roleOverride?: SpecialistRoleId,
     imageDataUrl?: string,
     chatModeOverride?: "chat" | "project",
+    displayText?: string,
   ): Promise<boolean> => {
     const targetThreadId = activeThreadIdRef.current;
     const targetThread = threadsRef.current.find((t) => t.id === targetThreadId);
@@ -1153,10 +1155,11 @@ export default function App() {
     setStreamingFailoverProvider(null);
     setStreamingThreadId(targetThreadId);
 
+    const visibleText = displayText ?? text;
     const userMsg: ChatMessage = {
       id: `usr_${Date.now()}`,
       role: "user",
-      content: text,
+      content: visibleText,
       timestamp: "Just now",
     };
     applyThreadsUpdate((prevThreads) =>
@@ -1370,6 +1373,126 @@ export default function App() {
     } finally {
       if (unlistenTurnEvent) unlistenTurnEvent();
       if (unlistenStreamDelta) unlistenStreamDelta();
+      if (activeTurnSeqRef.current === myTurnSeq) {
+        activeTurnThreadIdRef.current = null;
+        resetStreamingText();
+        setStreamingStatus("");
+        setLoadingModel(null);
+        setStreamingTraces([]);
+        setStreamingFailoverProvider(null);
+        setStreamingThreadId(null);
+        setIsGenerating(false);
+      }
+    }
+  };
+
+  const handleRunDirectSwarm = async (
+    tasks: SwarmTaskPayload[],
+    maxConcurrency: number,
+    displayPrompt: string,
+  ): Promise<boolean> => {
+    if (isGenerating || tasks.length === 0) return false;
+    const targetThreadId = activeThreadIdRef.current;
+    activeTurnThreadIdRef.current = targetThreadId;
+    turnCancelledRef.current = false;
+    resetStreamingText();
+    setStreamingStatus(`Running swarm (${tasks.length} parallel workers)...`);
+    setLoadingModel(null);
+    setStreamingTraces([]);
+    setStreamingFailoverProvider(null);
+    setStreamingThreadId(targetThreadId);
+
+    const userMsg: ChatMessage = {
+      id: `usr_${Date.now()}`,
+      role: "user",
+      content: displayPrompt,
+      timestamp: "Just now",
+    };
+    applyThreadsUpdate((prevThreads) =>
+      prevThreads.map((t) => {
+        if (t.id !== targetThreadId) return t;
+        const nextMsgs = [...t.messages, userMsg];
+        const firstUser = nextMsgs.find((m) => m.role === "user");
+        const nextTitle = firstUser
+          ? firstUser.content.slice(0, 36) + (firstUser.content.length > 36 ? "..." : "")
+          : t.title;
+        const hadUser = t.messages.some((m) => m.role === "user");
+        return {
+          ...t,
+          title: nextTitle,
+          mode: "project",
+          companion: hadUser ? t.companion : characterFamilyRef.current,
+          updatedAt: Date.now(),
+          messages: nextMsgs,
+        };
+      }),
+    );
+
+    setIsGenerating(true);
+    setCompanionState("WORKING");
+    setSpeechBubbleText(`Running swarm with ${tasks.length} parallel workers...`);
+    setShowSpeechBubble(true);
+
+    const myTurnSeq = ++activeTurnSeqRef.current;
+    try {
+      let content: string;
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const result = await invoke<unknown>("run_companion_swarm", {
+          tasks,
+          maxConcurrency,
+          parentSessionId: targetThreadId,
+        });
+        if (activeTurnSeqRef.current !== myTurnSeq) return false;
+        content = formatSwarmResultMarkdown(result);
+      } else {
+        content = formatSwarmResultMarkdown({
+          succeeded: tasks.length,
+          failed: 0,
+          merged_summary: tasks
+            .map((t) => `[${t.companion_id.toUpperCase()} / ${t.role_id}]\nPreview mode: ${t.prompt}`)
+            .join("\n\n"),
+        });
+      }
+
+      const asstMsg: ChatMessage = {
+        id: `asst_${Date.now()}`,
+        role: "assistant",
+        companion: characterFamilyRef.current,
+        content,
+        timestamp: "Just now",
+      };
+      applyThreadsUpdate((prevThreads) =>
+        prevThreads.map((t) =>
+          t.id === targetThreadId
+            ? { ...t, updatedAt: Date.now(), messages: [...t.messages, asstMsg] }
+            : t,
+        ),
+      );
+      setCompanionState("SUCCESS");
+      setSpeechBubbleText("Swarm completed.");
+      setTimeout(() => setCompanionState("IDLE"), 2000);
+      return true;
+    } catch (err) {
+      if (activeTurnSeqRef.current !== myTurnSeq) return false;
+      const errText = `Could not complete swarm run: ${String(err)}`;
+      setCompanionState("ERROR");
+      setSpeechBubbleText(errText);
+      const errMsg: ChatMessage = {
+        id: `err_${Date.now()}`,
+        role: "assistant",
+        content: errText,
+        timestamp: "Just now",
+      };
+      applyThreadsUpdate((prevThreads) =>
+        prevThreads.map((t) =>
+          t.id === targetThreadId
+            ? { ...t, updatedAt: Date.now(), messages: [...t.messages, errMsg] }
+            : t,
+        ),
+      );
+      return false;
+    } finally {
       if (activeTurnSeqRef.current === myTurnSeq) {
         activeTurnThreadIdRef.current = null;
         resetStreamingText();
@@ -1639,6 +1762,7 @@ export default function App() {
             <ConversationPage
               messages={messages}
               onSendMessage={handleSendMessage}
+              onRunDirectSwarm={handleRunDirectSwarm}
               isGenerating={isGenerating && streamingThreadId === activeThreadId}
               streamingText={streamingThreadId === activeThreadId ? streamingText : ""}
               streamingStatus={streamingThreadId === activeThreadId ? streamingStatus : ""}

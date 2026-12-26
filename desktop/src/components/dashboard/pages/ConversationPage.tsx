@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from "react"
 import { IconCheck } from "../../ui/Icons";
 import { MarkdownText } from "../../common/MarkdownText";
 import { searchFilesTimeSliced } from "../../../utils/fileIndex";
+import { parseSwarmInput, type SwarmTaskPayload } from "../../../utils/swarmCommand";
 import type { SpecialistRoleId } from "./AgentsPage";
 import {
   CharacterFamily,
@@ -69,6 +70,12 @@ interface ConversationPageProps {
     roleOverride?: SpecialistRoleId,
     imageDataUrl?: string,
     chatModeOverride?: "chat" | "project",
+    displayText?: string,
+  ) => Promise<void | boolean>;
+  onRunDirectSwarm?: (
+    tasks: SwarmTaskPayload[],
+    maxConcurrency: number,
+    displayPrompt: string,
   ) => Promise<void | boolean>;
   isGenerating: boolean;
   streamingText?: string;
@@ -379,6 +386,7 @@ MessageRow.displayName = "MessageRow";
 export const ConversationPage: React.FC<ConversationPageProps> = ({
   messages,
   onSendMessage,
+  onRunDirectSwarm,
   isGenerating,
   streamingText = "",
   streamingStatus = "",
@@ -533,6 +541,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     return "Good evening";
   };
   const [inputText, setInputText] = useState("");
+  const [swarmMode, setSwarmMode] = useState(false);
+  const [swarmNotice, setSwarmNotice] = useState("");
   const [loadingElapsed, setLoadingElapsed] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
@@ -568,6 +578,14 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
 
   const activeThreadObj = threads.find((t) => t.id === activeThreadId);
   const isProjectMode = activeThreadObj?.mode === "project";
+  useEffect(() => {
+    if (!isProjectMode && swarmMode) {
+      setSwarmMode(false);
+    }
+    if (isProjectMode && swarmNotice.includes("only available in Project Chat")) {
+      setSwarmNotice("");
+    }
+  }, [isProjectMode, swarmMode, swarmNotice]);
   const activeWorkspaceRoot = activeThreadObj?.workspaceRoot || "";
   const activeFolderName = activeWorkspaceRoot
     ? activeWorkspaceRoot.split(/[\\/]/).filter(Boolean).pop() || activeWorkspaceRoot
@@ -679,13 +697,50 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     if (e) e.preventDefault();
     if (!inputText.trim() || isGenerating) return;
     const text = inputText.trim();
+    const parsed = parseSwarmInput(text, isProjectMode && swarmMode);
+
+    if (!isProjectMode && parsed.kind !== "normal") {
+      setSwarmNotice("Swarm is only available in Project Chat. Open or switch to a project thread first.");
+      return;
+    }
+
+    if (parsed.kind === "empty") {
+      setSwarmNotice("Usage: /swarm <goal> or /swarm task 1 | task 2");
+      return;
+    }
+
+    if (parsed.kind === "direct") {
+      setSwarmNotice("");
+      setInputText("");
+      setSwarmMode(false);
+      if (onRunDirectSwarm) {
+        await onRunDirectSwarm(parsed.tasks, parsed.maxConcurrency, parsed.displayPrompt);
+      } else {
+        setSwarmNotice("Swarm execution is unavailable in this view.");
+      }
+      return;
+    }
+
+    setSwarmNotice("");
     const capturedScreen = screenContext;
+    const isAgentSwarm = parsed.kind === "agent";
+    const outgoingText = isAgentSwarm ? parsed.prompt : text;
+    const displayText = isAgentSwarm ? parsed.displayPrompt : undefined;
     const payload = capturedScreen
-      ? `${text}\n\n[Screen Context: ${capturedScreen.summary}]`
-      : text;
+      ? `${outgoingText}\n\n[Screen Context: ${capturedScreen.summary}]`
+      : outgoingText;
     setInputText("");
+    if (isAgentSwarm) {
+      setSwarmMode(false);
+    }
     try {
-      const ok = await onSendMessage(payload, undefined, capturedScreen?.image_data_url);
+      const ok = await onSendMessage(
+        payload,
+        undefined,
+        capturedScreen?.image_data_url,
+        isAgentSwarm ? "project" : undefined,
+        displayText,
+      );
       if (ok !== false) {
         setScreenContext(null);
         setScreenError("");
@@ -1354,6 +1409,42 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               )}
             </div>
           )}
+          {swarmNotice && (
+            <div
+              role="status"
+              style={{
+                maxWidth: "740px",
+                margin: "0 auto 8px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "6px 10px",
+                borderRadius: "10px",
+                background: "rgba(34, 211, 238, 0.1)",
+                border: "1px solid rgba(34, 211, 238, 0.35)",
+                fontSize: "12px",
+                color: "#a5f3fc",
+              }}
+            >
+              <span style={{ flex: 1 }}>{swarmNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSwarmNotice("")}
+                aria-label="Dismiss swarm notice"
+                style={{
+                  background: "transparent",
+                  border: "none",
+                  color: "inherit",
+                  cursor: "pointer",
+                  padding: "0 2px",
+                  fontSize: "13px",
+                  lineHeight: 1,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )}
           {!isGenerating && lastAssistantCompanion && lastAssistantCompanion !== selectedFamily && (
             <div
               role="status"
@@ -1427,6 +1518,27 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 @ File
               </button>
             )}
+            {isProjectMode && (
+              <button
+                type="button"
+                className="caelus-chip"
+                aria-pressed={swarmMode}
+                title="Toggle parallel swarm mode (or type /swarm)"
+                onClick={() => {
+                  setSwarmMode((prev) => !prev);
+                  setSwarmNotice("");
+                }}
+                style={{
+                  alignSelf: "center",
+                  padding: "6px 10px",
+                  borderColor: swarmMode ? "rgba(34, 211, 238, 0.55)" : undefined,
+                  background: swarmMode ? "rgba(34, 211, 238, 0.14)" : undefined,
+                  color: swarmMode ? "#67e8f9" : undefined,
+                }}
+              >
+                Swarm
+              </button>
+            )}
             <button
               type="button"
               className="caelus-chip"
@@ -1492,9 +1604,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               ref={textareaRef}
               aria-label={`Message ${activeMeta.label}`}
               placeholder={
-                isProjectMode && activeFolderName
-                  ? `Ask or edit files in ${activeFolderName}...`
-                  : `Message ${activeMeta.label}...`
+                isProjectMode && swarmMode
+                  ? "Swarm mode: describe a multi-part goal, or separate tasks with | for parallel workers..."
+                  : isProjectMode && activeFolderName
+                    ? `Ask or edit files in ${activeFolderName}...`
+                    : `Message ${activeMeta.label}...`
               }
               rows={1}
               value={inputText}
