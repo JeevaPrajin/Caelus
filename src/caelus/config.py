@@ -9,7 +9,6 @@ import shutil
 import sys
 from typing import Literal, Optional, Union
 from pydantic import BaseModel, Field, ValidationError, field_validator
-import keyring
 
 logger = logging.getLogger(__name__)
 
@@ -495,9 +494,15 @@ def setup_logging(
 # Windows DPAPI Keyring Secret Store
 # =====================================================================
 
+def _get_keyring():
+    import keyring
+
+    return keyring.get_keyring()
+
+
 def set_api_key(service: str, key: str) -> None:
     """Stores a secret securely in Windows Credential Manager via keyring."""
-    kr = keyring.get_keyring()
+    kr = _get_keyring()
     kr.set_password(SERVICE_NAME, service, key)
 
 
@@ -515,7 +520,7 @@ def get_api_key(service: str) -> Optional[str]:
 
     # 2. Check Windows Credential Manager via keyring
     try:
-        kr = keyring.get_keyring()
+        kr = _get_keyring()
         return kr.get_password(SERVICE_NAME, service)
     except Exception:
         return None
@@ -524,7 +529,7 @@ def get_api_key(service: str) -> Optional[str]:
 def delete_api_key(service: str) -> None:
     """Removes a secret from Windows Credential Manager."""
     try:
-        kr = keyring.get_keyring()
+        kr = _get_keyring()
         kr.delete_password(SERVICE_NAME, service)
     except Exception:
         pass

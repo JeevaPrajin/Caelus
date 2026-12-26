@@ -241,10 +241,35 @@ fn spawn_double_esc_monitor(app: AppHandle, enabled: Arc<std::sync::atomic::Atom
                 let mut was_down = false;
                 let mut last_press: Option<std::time::Instant> = None;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let is_enabled = enabled.load(std::sync::atomic::Ordering::Relaxed);
+                    let sleep_ms = if !is_enabled {
+                        250
+                    } else {
+                        let overlay_vis = app
+                            .get_webview_window("overlay")
+                            .and_then(|ov| ov.is_visible().ok())
+                            .unwrap_or(false);
+                        let is_active = overlay_vis
+                            || app
+                                .try_state::<AppState>()
+                                .map(|st| {
+                                    st.active_sessions
+                                        .lock()
+                                        .map(|s| !s.is_empty())
+                                        .unwrap_or(false)
+                                        || st
+                                            .pending_approvals
+                                            .lock()
+                                            .map(|p| !p.is_empty())
+                                            .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                        if is_active { 25 } else { 80 }
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                     let is_down = unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16) & 0x8000 != 0 };
                     if is_down && !was_down {
-                        if enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                        if is_enabled {
                             let now = std::time::Instant::now();
                             let is_double = last_press
                                 .map(|prev| {

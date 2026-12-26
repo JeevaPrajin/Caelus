@@ -1839,6 +1839,62 @@ class NamedPipeServer:
 
             threading.Thread(target=_run_tg_update, daemon=True).start()
 
+        elif method == "caelus.query_ambient":
+            try:
+                p = params if isinstance(params, dict) else {}
+                since_raw = p.get("since_hours")
+                since_hours = float(since_raw) if since_raw is not None else None
+                res = self.core_service.query_ambient(
+                    query=str(p.get("query") or ""),
+                    limit=max(1, min(_safe_int(p.get("limit"), 10), 100)),
+                    app_filter=p.get("app_filter"),
+                    since_hours=since_hours,
+                )
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except Exception as exc:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+        elif method == "caelus.discover_workflows":
+            try:
+                p = params if isinstance(params, dict) else {}
+                since_raw = p.get("since_hours", 168.0)
+                since_hours = max(0.0, float(since_raw if since_raw is not None else 168.0))
+                res = self.core_service.discover_workflows(
+                    min_occurrences=max(1, min(_safe_int(p.get("min_occurrences"), 3), 50)),
+                    since_hours=since_hours,
+                )
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except Exception as exc:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+        elif method == "caelus.list_tts_providers":
+            try:
+                res = self.core_service.list_tts_providers()
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except Exception as exc:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+        elif method == "caelus.evaluate_os_event":
+            try:
+                p = params if isinstance(params, dict) else {}
+                ev_payload = p.get("payload") if isinstance(p.get("payload"), dict) else None
+                res = self.core_service.evaluate_os_event(
+                    kind=str(p.get("kind") or ""),
+                    source_app=str(p.get("source_app") or ""),
+                    window_title=str(p.get("window_title") or ""),
+                    summary=str(p.get("summary") or ""),
+                    payload=ev_payload,
+                )
+                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except ValueError as ve:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+            except Exception as exc:
+                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
         else:
             err_frame = Frame(
                 frame_type=FrameType.RESPONSE,

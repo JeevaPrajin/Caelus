@@ -519,6 +519,11 @@ class CaelusCoreService:
         self._session_roles: Dict[str, str] = {}
         self._session_cancel_tokens: Dict[str, Any] = {}
         self.subagent_supervisor: Optional[Any] = None
+        self._voice_status_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._ambient_store: Optional[Any] = None
+        self._workflow_miner: Optional[Any] = None
+        self._tts_registry: Optional[Any] = None
+        self._event_trigger_engine: Optional[Any] = None
 
     def register_event_sink(self, sink: Callable[[str, Dict[str, Any]], Any]) -> None:
         """Registers a callback(event_name, data) for unsolicited daemon push events."""
@@ -1765,6 +1770,13 @@ class CaelusCoreService:
                 self.tombstone_ledger.close()
             except Exception as exc:
                 logger.debug("Tombstone ledger close error: %s", exc)
+
+        if self._ambient_store is not None:
+            try:
+                await asyncio.to_thread(self._ambient_store.close)
+            except Exception as exc:
+                logger.debug("AmbientTimelineStore close error: %s", exc)
+            self._ambient_store = None
 
         if self.audit_ledger:
             try:
@@ -3293,7 +3305,15 @@ class CaelusCoreService:
         return vp
 
     def get_voice_status(self) -> Dict[str, Any]:
-        """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio)."""
+        """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio), cached 15s."""
+        now = time.monotonic()
+        cached = getattr(self, "_voice_status_cache", None)
+        if cached is not None and (now - cached[0]) < 15.0:
+            res = dict(cached[1])
+            res["active_companion"] = self.active_companion_id
+            res["voice_id"] = self.get_active_voice_id()
+            res["ptt_active"] = bool(getattr(self, "_ptt_active", False))
+            return res
         try:
             from caelus.speech.tts import TextToSpeech
             tts = TextToSpeech(
@@ -3304,12 +3324,14 @@ class CaelusCoreService:
             diag = tts.get_diagnostics()
         except Exception as exc:
             diag = {"kokoro_available": False, "error": str(exc)}
-        return {
+        res = {
             "active_companion": self.active_companion_id,
             "voice_id": self.get_active_voice_id(),
             "ptt_active": bool(getattr(self, "_ptt_active", False)),
             "tts": diag,
         }
+        self._voice_status_cache = (now, dict(res))
+        return res
 
     async def voice_doctor(self, record_seconds: float = 3.0) -> Dict[str, Any]:
         """Runs end-to-end voice pipeline diagnostics (devices, mic, VAD, STT, TTS, voices)."""
@@ -3373,6 +3395,7 @@ class CaelusCoreService:
                     merged[str(k).lower()] = str(v).strip()
             sp.companion_voices = merged
         self._save_config()
+        self._voice_status_cache = None
 
         vp = getattr(self, "_voice_pipeline", None)
         if vp is not None:
@@ -4050,3 +4073,99 @@ class CaelusCoreService:
             self._ensure_telegram_approval_handler()
 
         return self.get_telegram_settings()
+
+    def _ensure_ambient_store(self) -> Any:
+        """Lazily opens AmbientTimelineStore at data_dir/ambient_timeline.db."""
+        if self._ambient_store is None:
+            from caelus.memory.ambient_timeline import AmbientPrivacyFilter, AmbientTimelineStore
+
+            dc = getattr(self.cfg, "desktop_control", None)
+            excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
+            pf = AmbientPrivacyFilter(excluded_apps=excluded)
+            self._ambient_store = AmbientTimelineStore(
+                db_path=Path(self.cfg.data_dir) / "ambient_timeline.db",
+                privacy_filter=pf,
+            )
+        return self._ambient_store
+
+    def query_ambient(
+        self,
+        query: str = "",
+        limit: int = 10,
+        app_filter: Optional[str] = None,
+        since_hours: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queries the lazy-initialized privacy-filtered ambient timeline."""
+        from dataclasses import asdict
+
+        capped_limit = max(1, min(int(limit), 100))
+        store = self._ensure_ambient_store()
+        events = store.search(
+            query=query,
+            limit=capped_limit,
+            app_filter=app_filter,
+            since_hours=since_hours,
+        )
+        return {"events": [asdict(ev) for ev in events], "count": len(events)}
+
+    def discover_workflows(
+        self,
+        min_occurrences: int = 3,
+        since_hours: float = 168.0,
+    ) -> Dict[str, Any]:
+        """Mines recurring multi-step workflows from recent ambient timeline events."""
+        from dataclasses import asdict
+
+        if self._workflow_miner is None:
+            from caelus.memory.workflow_miner import WorkflowMiner
+
+            self._workflow_miner = WorkflowMiner()
+        events = self._ensure_ambient_store().recent(limit=500, since_hours=since_hours)
+        suggestions = self._workflow_miner.discover(
+            events,
+            min_occurrences=max(1, int(min_occurrences)),
+        )
+        return {"suggestions": [asdict(s) for s in suggestions], "count": len(suggestions)}
+
+    def list_tts_providers(self) -> Dict[str, Any]:
+        """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
+        if self._tts_registry is None:
+            from caelus.speech.tts_providers import (
+                BuiltinTTSProvider,
+                CosyVoiceTTSProvider,
+                PiperTTSProvider,
+                TTSProviderRegistry,
+            )
+
+            self._tts_registry = TTSProviderRegistry(
+                providers=[
+                    BuiltinTTSProvider(),
+                    PiperTTSProvider(),
+                    CosyVoiceTTSProvider(),
+                ]
+            )
+        return {"providers": self._tts_registry.list_providers()}
+
+    def evaluate_os_event(
+        self,
+        kind: str,
+        source_app: str,
+        window_title: str = "",
+        summary: str = "",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluates a privacy-gated OS event against lazy EventTriggerEngine rules."""
+        from dataclasses import asdict
+        from caelus.automation.event_triggers import EventTriggerEngine, OSEvent
+
+        if self._event_trigger_engine is None:
+            self._event_trigger_engine = EventTriggerEngine()
+        event = OSEvent(
+            kind=str(kind or ""),
+            source_app=str(source_app or ""),
+            window_title=str(window_title or ""),
+            summary=str(summary or ""),
+            payload=dict(payload) if isinstance(payload, dict) else {},
+        )
+        actions = self._event_trigger_engine.evaluate(event)
+        return {"actions": [asdict(a) for a in actions], "count": len(actions)}
