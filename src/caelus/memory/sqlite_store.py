@@ -63,6 +63,9 @@ class SQLiteMemoryStore:
                 cur.execute("PRAGMA journal_mode = WAL;")
                 cur.execute("PRAGMA foreign_keys = ON;")
             cur.execute("PRAGMA synchronous = NORMAL;")
+            cur.execute("PRAGMA cache_size = -16000;")
+            cur.execute("PRAGMA temp_store = MEMORY;")
+            cur.execute("PRAGMA mmap_size = 67108864;")
             if read_only:
                 cur.execute("PRAGMA query_only = ON;")
         finally:
@@ -109,11 +112,6 @@ class SQLiteMemoryStore:
                 raise RuntimeError("Database connection is closed.")
             cur = self._conn.cursor()
             try:
-                cur.execute("PRAGMA busy_timeout = 30000;")
-                cur.execute("PRAGMA journal_mode = WAL;")
-                cur.execute("PRAGMA synchronous = NORMAL;")
-                cur.execute("PRAGMA foreign_keys = ON;")
-
                 # Base memories table
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS memories (
@@ -277,7 +275,6 @@ class SQLiteMemoryStore:
                     );
                 """)
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_kg_aliases_canon ON kg_aliases(canonical_id);")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_kg_edges_target ON kg_edges(target_id);")
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS procedural_skills (

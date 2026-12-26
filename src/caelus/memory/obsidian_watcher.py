@@ -6,7 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 import threading
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -23,14 +23,14 @@ class _ObsidianWatchHandler(FileSystemEventHandler):
         super().__init__()
         self._coordinator = coordinator
 
-    def _handle(self, event: FileSystemEvent) -> None:
+    def _handle(self, event: FileSystemEvent, *, is_delete: bool = False) -> None:
         if getattr(event, "is_directory", False):
             return
         src_path = getattr(event, "src_path", None)
         dest_path = getattr(event, "dest_path", None)
         for p in (src_path, dest_path):
             if p and str(p).lower().endswith(".md"):
-                self._coordinator._notify_file_event(Path(str(p)))
+                self._coordinator._notify_file_event(Path(str(p)), is_delete=is_delete)
 
     def on_created(self, event: FileSystemEvent) -> None:
         self._handle(event)
@@ -39,10 +39,10 @@ class _ObsidianWatchHandler(FileSystemEventHandler):
         self._handle(event)
 
     def on_deleted(self, event: FileSystemEvent) -> None:
-        self._handle(event)
+        self._handle(event, is_delete=True)
 
     def on_moved(self, event: FileSystemEvent) -> None:
-        self._handle(event)
+        self._handle(event, is_delete=True)
 
 
 class ObsidianSyncCoordinator:
@@ -72,6 +72,10 @@ class ObsidianSyncCoordinator:
         self._debounce_timer: Optional[threading.Timer] = None
         self._sync_lock = asyncio.Lock()
         self._pending_sync = False
+        self._max_dirty_paths = 200
+        self._dirty_paths: Set[Path] = set()
+        self._force_full_scan = True
+        self._stat_cache: Dict[str, Tuple[int, int, str]] = {}
         self.total_syncs = 0
         self.last_stats: Dict[str, int] = {"scanned": 0, "updated": 0, "skipped": 0}
 
@@ -85,12 +89,17 @@ class ObsidianSyncCoordinator:
         except Exception:
             return False
 
-    def _notify_file_event(self, fpath: Path) -> None:
+    def _notify_file_event(self, fpath: Path, *, is_delete: bool = False) -> None:
         if self.sync_mode != "auto_watch" or self._is_quarantined_fn():
             return
         if not self._is_eligible_path(fpath):
             return
         with self._timer_lock:
+            if is_delete or len(self._dirty_paths) >= self._max_dirty_paths:
+                self._force_full_scan = True
+                self._dirty_paths.clear()
+            elif not self._force_full_scan:
+                self._dirty_paths.add(fpath)
             if self._debounce_timer is not None:
                 self._debounce_timer.cancel()
             timer = threading.Timer(self.debounce_sec, self._schedule_async_sync)
@@ -122,7 +131,28 @@ class ObsidianSyncCoordinator:
 
         async with self._sync_lock:
             self._pending_sync = False
-            stats = await self.vault.sync_vault_to_store(self.store)
+            with self._timer_lock:
+                full_scan = force or self._force_full_scan or not self._dirty_paths
+                only_paths: Optional[Set[Path]] = None if full_scan else set(self._dirty_paths)
+                self._dirty_paths.clear()
+                self._force_full_scan = False
+            try:
+                stats = await self.vault.sync_vault_to_store(
+                    self.store,
+                    stat_cache=self._stat_cache,
+                    only_paths=only_paths,
+                )
+            except Exception:
+                with self._timer_lock:
+                    if full_scan:
+                        self._force_full_scan = True
+                    elif only_paths:
+                        if len(self._dirty_paths) + len(only_paths) > self._max_dirty_paths:
+                            self._force_full_scan = True
+                            self._dirty_paths.clear()
+                        else:
+                            self._dirty_paths.update(only_paths)
+                raise
             self.last_stats = dict(stats)
             self.total_syncs += 1
             if self.on_synced_callback is not None:

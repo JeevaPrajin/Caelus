@@ -122,6 +122,23 @@ def _make_handler_class(
             finally:
                 _close_quietly(client)
 
+        def _drain_request_body(self, max_bytes: int = 65536) -> None:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return
+            try:
+                remaining = min(max(0, int(raw_len)), max(0, int(max_bytes)))
+            except ValueError:
+                return
+            while remaining > 0:
+                try:
+                    chunk = self.rfile.read(min(remaining, 8192))
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+
         def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str, str]]]:
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
@@ -133,6 +150,7 @@ def _make_handler_class(
             if length < 0:
                 return None, (400, "Invalid Content-Length header.", "invalid_request_error")
             if length > MAX_BODY_BYTES:
+                self._drain_request_body()
                 return None, (413, f"Request body exceeds limit ({MAX_BODY_BYTES} bytes).", "invalid_request_error")
             raw = self.rfile.read(length) if length > 0 else b""
             try:
@@ -244,10 +262,12 @@ def _make_handler_class(
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path != "/v1/chat/completions":
+                self._drain_request_body()
                 self._send_error_json(404, f"Unknown endpoint: {path}", "not_found_error")
                 return
 
             if not self._is_authorized():
+                self._drain_request_body()
                 self._send_error_json(401, "Missing or invalid Bearer token.", "authentication_error")
                 return
 

@@ -227,45 +227,116 @@ class ObsidianVault:
                     continue
         return sorted(results)
 
-    def _read_vault_snapshot(self) -> List[Tuple[Path, str, float, str]]:
-        """Read all eligible vault files off the event loop."""
-        files = self.list_markdown_files()
-        snapshot: List[Tuple[Path, str, float, str]] = []
+    def _validate_markdown_file(self, fpath: Path, max_bytes: int) -> Optional[Path]:
+        if not fpath.name.lower().endswith(".md") or _is_reparse_or_link(fpath):
+            return None
+        try:
+            rel = fpath.relative_to(self.vault_path)
+            if self._is_excluded_rel(rel):
+                return None
+            validated = self.path_guard.authorize_path(str(fpath), mode="read")
+            if validated.stat().st_size > max_bytes:
+                return None
+            return validated
+        except Exception:
+            return None
+
+    def _read_vault_snapshot(
+        self,
+        stat_cache: Optional[Dict[str, Tuple[int, int, str]]] = None,
+        only_paths: Optional[Set[Path]] = None,
+    ) -> List[Tuple[Path, str, float, Tuple[int, int], Optional[str], Optional[str]]]:
+        """Stat eligible vault files off the event loop, skipping reads when stat_cache matches."""
+        if only_paths:
+            max_bytes = max(1024, int(self.config.max_note_bytes))
+            seen: Set[Path] = set()
+            files: List[Path] = []
+            for raw_path in only_paths:
+                validated = self._validate_markdown_file(Path(raw_path), max_bytes)
+                if validated is not None and validated not in seen:
+                    seen.add(validated)
+                    files.append(validated)
+            files.sort()
+        else:
+            files = self.list_markdown_files()
+
+        snapshot: List[Tuple[Path, str, float, Tuple[int, int], Optional[str], Optional[str]]] = []
         for fpath in files:
             rel_posix = fpath.relative_to(self.vault_path).as_posix()
             try:
+                st = fpath.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = stat_cache.get(rel_posix) if stat_cache is not None else None
+                if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+                    snapshot.append((fpath, rel_posix, st.st_mtime, sig, None, cached[2]))
+                    continue
                 raw_text = fpath.read_text(encoding="utf-8", errors="replace")
-                mtime = fpath.stat().st_mtime
-                snapshot.append((fpath, rel_posix, mtime, raw_text))
+                snapshot.append((fpath, rel_posix, st.st_mtime, sig, raw_text, None))
             except OSError as exc:
                 logger.debug("Failed reading Obsidian note %s: %s", rel_posix, exc)
         return snapshot
 
-    async def sync_vault_to_store(self, store: Any) -> Dict[str, int]:
+    async def sync_vault_to_store(
+        self,
+        store: Any,
+        stat_cache: Optional[Dict[str, Tuple[int, int, str]]] = None,
+        only_paths: Optional[Set[Path]] = None,
+    ) -> Dict[str, int]:
         """Incrementally index Markdown notes and [[wikilink]]/tag edges into SQLiteMemoryStore."""
         if not self.is_available() or store is None:
             return {"scanned": 0, "updated": 0, "skipped": 0}
 
-        snapshot = await asyncio.to_thread(self._read_vault_snapshot)
+        is_full_scan = not only_paths
+        snapshot = await asyncio.to_thread(self._read_vault_snapshot, stat_cache, only_paths)
         updated = 0
         skipped = 0
         active_mem_ids: Set[str] = set()
         active_node_ids: Set[str] = set()
+        seen_rels: Set[str] = set()
 
         # Detect duplicate stems so distinct folders do not collide in kg_nodes
         stem_counts: Dict[str, int] = {}
-        for fpath, _, _, _ in snapshot:
-            st = canonical_node_id(fpath.stem)
-            if st:
-                stem_counts[st] = stem_counts.get(st, 0) + 1
+        if is_full_scan:
+            for fpath, _, _, _, _, _ in snapshot:
+                st_id = canonical_node_id(fpath.stem)
+                if st_id:
+                    stem_counts[st_id] = stem_counts.get(st_id, 0) + 1
 
-        for fpath, rel_posix, mtime, raw_text in snapshot:
+        for fpath, rel_posix, mtime, sig, raw_text, cached_digest in snapshot:
+            seen_rels.add(rel_posix)
             stem_id = canonical_node_id(fpath.stem)
             if not stem_id:
                 continue
-            node_id = stem_id if stem_counts.get(stem_id, 0) <= 1 else canonical_node_id(rel_posix[:-3])
+            if is_full_scan:
+                node_id = stem_id if stem_counts.get(stem_id, 0) <= 1 else canonical_node_id(rel_posix[:-3])
+            else:
+                existing_stem = store.get_kg_node_sync(stem_id) if hasattr(store, "get_kg_node_sync") else None
+                if existing_stem and existing_stem.get("vault_rel_path") and existing_stem.get("vault_rel_path") != rel_posix:
+                    node_id = canonical_node_id(rel_posix[:-3])
+                else:
+                    node_id = stem_id
             rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="replace")).hexdigest()[:16]
             mem_id = f"obs-{rel_hash}"
+
+            existing = store.get_kg_node_sync(node_id) if hasattr(store, "get_kg_node_sync") else None
+            if (
+                raw_text is None
+                and cached_digest is not None
+                and existing
+                and existing.get("content_hash") == cached_digest
+                and existing.get("vault_rel_path") == rel_posix
+            ):
+                active_node_ids.add(node_id)
+                active_mem_ids.add(mem_id)
+                skipped += 1
+                continue
+
+            if raw_text is None:
+                try:
+                    raw_text = await asyncio.to_thread(fpath.read_text, encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    logger.debug("Failed reading Obsidian note %s: %s", rel_posix, exc)
+                    continue
 
             tomb_ledger = getattr(store, "tombstone_ledger", None)
             if tomb_ledger is not None and tomb_ledger.is_tombstoned(mem_id, raw_text):
@@ -276,10 +347,9 @@ class ObsidianVault:
             active_mem_ids.add(mem_id)
 
             digest = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
-            existing = None
-            if hasattr(store, "get_kg_node_sync"):
-                existing = store.get_kg_node_sync(node_id)
             if existing and existing.get("content_hash") == digest and existing.get("vault_rel_path") == rel_posix:
+                if stat_cache is not None:
+                    stat_cache[rel_posix] = (sig[0], sig[1], digest)
                 skipped += 1
                 continue
 
@@ -349,9 +419,16 @@ class ObsidianVault:
                     if alias_id and alias_id != node_id:
                         await store.register_kg_alias(alias_id, node_id, confidence=1.0)
 
+            if stat_cache is not None:
+                stat_cache[rel_posix] = (sig[0], sig[1], digest)
             updated += 1
 
-        if hasattr(store, "prune_stale_obsidian_notes"):
+        if is_full_scan and stat_cache is not None:
+            for rel_key in list(stat_cache.keys()):
+                if rel_key not in seen_rels:
+                    stat_cache.pop(rel_key, None)
+
+        if is_full_scan and hasattr(store, "prune_stale_obsidian_notes"):
             try:
                 await store.prune_stale_obsidian_notes(active_mem_ids, active_node_ids)
             except Exception as prune_err:
