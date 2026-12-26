@@ -31,6 +31,10 @@ export type ParsedSwarmInput =
 
 const SWARM_PREFIX_RE = /^\/swarm(?:\s+([\s\S]*))?$/i;
 
+export function isClearCommand(rawInput: string): boolean {
+  return /^\/clear(?:\s+.*)?$/i.test((rawInput || "").trim());
+}
+
 export function parseSwarmInput(
   rawInput: string,
   swarmModeActive: boolean,

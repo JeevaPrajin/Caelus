@@ -524,6 +524,39 @@ export default function App() {
     }
     persistThreads(remaining);
   };
+
+  const handleClearThread = async (threadId?: string) => {
+    const targetId = threadId || activeThreadIdRef.current;
+    if (!targetId) return;
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("clear_session", { sessionId: targetId });
+      } catch {}
+    }
+    applyThreadsUpdate((prev) =>
+      prev.map((t) => {
+        if (t.id !== targetId) return t;
+        const clearedMsg: ChatMessage = {
+          id: `m_clear_${Date.now()}`,
+          role: "assistant",
+          companion: characterFamilyRef.current,
+          content:
+            t.mode === "project" && t.workspaceRoot
+              ? `Session cleared. Project workspace remains attached: ${t.workspaceRoot}.`
+              : "Session cleared. Ready for a fresh conversation.",
+          timestamp: "Just now",
+        };
+        return {
+          ...t,
+          updatedAt: Date.now(),
+          messages: [clearedMsg],
+        };
+      }),
+    );
+    setSpeechBubbleText("Session history cleared.");
+  };
+
   const [isGenerating, setIsGenerating] = useState(false);
 
   // Security Clearance Modal Queue & Shadow Rules State
@@ -1433,6 +1466,27 @@ export default function App() {
     setSpeechBubbleText(`Running swarm with ${tasks.length} parallel workers...`);
     setShowSpeechBubble(true);
 
+    setSwarmState({
+      swarmId: `pending_${Date.now()}`,
+      active: true,
+      dismissed: false,
+      workers: Object.fromEntries(
+        tasks.map((t) => [
+          t.task_id,
+          {
+            task_id: t.task_id,
+            companion_id: t.companion_id,
+            role_id: t.role_id,
+            status: "running" as const,
+            detail: "Queued worker...",
+          },
+        ]),
+      ),
+      succeeded: 0,
+      failed: 0,
+      status: "running",
+    });
+
     const myTurnSeq = ++activeTurnSeqRef.current;
     try {
       let content: string;
@@ -1469,12 +1523,18 @@ export default function App() {
             : t,
         ),
       );
+      setSwarmState((prev) =>
+        prev.active ? { ...prev, active: false, status: prev.failed > 0 ? "partial" : "completed" } : prev,
+      );
       setCompanionState("SUCCESS");
       setSpeechBubbleText("Swarm completed.");
       setTimeout(() => setCompanionState("IDLE"), 2000);
       return true;
     } catch (err) {
       if (activeTurnSeqRef.current !== myTurnSeq) return false;
+      setSwarmState((prev) =>
+        prev.active ? { ...prev, active: false, status: "failed" } : prev,
+      );
       const errText = `Could not complete swarm run: ${String(err)}`;
       setCompanionState("ERROR");
       setSpeechBubbleText(errText);
@@ -1716,6 +1776,7 @@ export default function App() {
             <div
               className="card-cockpit"
               style={{
+                flexShrink: 0,
                 margin: "10px 24px 0",
                 padding: "10px 14px",
                 display: "flex",
@@ -1758,6 +1819,7 @@ export default function App() {
             </div>
           )}
 
+          <div className="dashboard-route-slot">
           {activeRoute === "chat" && (
             <ConversationPage
               messages={messages}
@@ -1778,6 +1840,7 @@ export default function App() {
               onNewProjectThread={() => void handleNewProjectThread()}
               onChangeProjectFolder={(tid) => void handleChangeProjectFolder(tid)}
               onDeleteThread={handleDeleteThread}
+              onClearThread={() => void handleClearThread(activeThreadId)}
               selectedFamily={characterFamily}
               onSelectFamily={handleSelectFamily}
               activeRole={specialistRole}
@@ -1830,6 +1893,7 @@ export default function App() {
           {activeRoute === "automations" && (
             <IntegrationsPage daemonConnected={daemonConnected} initialTab="proactive" />
           )}
+          </div>
         </main>
 
         {/* Contextual Right Inspector (300px) */}

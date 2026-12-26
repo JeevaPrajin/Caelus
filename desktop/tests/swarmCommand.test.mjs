@@ -25,7 +25,7 @@ function loadSwarmCommand() {
   return mod.exports;
 }
 
-const { parseSwarmInput, formatSwarmResultMarkdown } = loadSwarmCommand();
+const { isClearCommand, parseSwarmInput, formatSwarmResultMarkdown } = loadSwarmCommand();
 
 test("normal text without /swarm and swarmModeActive=false returns normal", () => {
   assert.deepEqual(parseSwarmInput("hello world", false), {
@@ -120,4 +120,14 @@ test("formatSwarmResultMarkdown handles merged_summary, fallback outcomes, and m
 
   const bad = formatSwarmResultMarkdown(null);
   assert.equal(bad, "**Swarm completed**\n\nNo swarm result payload returned.");
+});
+
+test("isClearCommand matches /clear commands only", () => {
+  assert.equal(isClearCommand("/clear"), true);
+  assert.equal(isClearCommand("  /CLEAR  "), true);
+  assert.equal(isClearCommand("/clear now"), true);
+
+  assert.equal(isClearCommand("clear the screen"), false);
+  assert.equal(isClearCommand("please /clear"), false);
+  assert.equal(isClearCommand("/swarm clear"), false);
 });

@@ -187,7 +187,8 @@ export const SwarmProgressStrip: React.FC<SwarmProgressStripProps> = ({ state, o
       role="status"
       aria-live="polite"
       style={{
-        margin: "10px 24px 0",
+        flexShrink: 0,
+        margin: "10px 24px 8px",
         padding: "8px 12px",
         borderRadius: "10px",
         background: "rgba(8, 14, 24, 0.88)",

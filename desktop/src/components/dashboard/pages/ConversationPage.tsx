@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from "react"
 import { IconCheck } from "../../ui/Icons";
 import { MarkdownText } from "../../common/MarkdownText";
 import { searchFilesTimeSliced } from "../../../utils/fileIndex";
-import { parseSwarmInput, type SwarmTaskPayload } from "../../../utils/swarmCommand";
+import { isClearCommand, parseSwarmInput, type SwarmTaskPayload } from "../../../utils/swarmCommand";
 import type { SpecialistRoleId } from "./AgentsPage";
 import {
   CharacterFamily,
@@ -93,6 +93,7 @@ interface ConversationPageProps {
   onNewProjectThread?: () => void;
   onChangeProjectFolder?: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
+  onClearThread?: () => Promise<void> | void;
   selectedFamily: CharacterFamily;
   onSelectFamily: (family: CharacterFamily) => void;
   activeRole?: SpecialistRoleId;
@@ -401,6 +402,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   onNewProjectThread,
   onChangeProjectFolder,
   onDeleteThread,
+  onClearThread,
   selectedFamily,
   onSelectFamily,
   activeRole = "companion",
@@ -697,6 +699,15 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     if (e) e.preventDefault();
     if (!inputText.trim() || isGenerating) return;
     const text = inputText.trim();
+    if (isClearCommand(text)) {
+      setInputText("");
+      setSwarmNotice("");
+      setSwarmMode(false);
+      setScreenContext(null);
+      setScreenError("");
+      await onClearThread?.();
+      return;
+    }
     const parsed = parseSwarmInput(text, isProjectMode && swarmMode);
 
     if (!isProjectMode && parsed.kind !== "normal") {
@@ -844,7 +855,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   return (
     <div
       className="page-container conversation-page"
-      style={{ display: "flex", flexDirection: "row", height: "100%", overflow: "hidden", padding: 0 }}
+      style={{ display: "flex", flexDirection: "row", flex: 1, minHeight: 0, overflow: "hidden", padding: 0 }}
     >
       {/* Left Chat History Sidebar */}
       <aside
@@ -1153,7 +1164,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     color: "var(--text-muted)",
                   }}
                 >
-                  Conversation only — project files, terminal, vault writes, browser &amp; UI tools disabled
+                  Conversation &amp; web search — project files, terminal, vault writes, browser &amp; UI tools disabled
                 </span>
               </div>
               {onNewProjectThread && (
