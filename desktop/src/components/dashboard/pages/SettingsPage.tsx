@@ -15,6 +15,15 @@ import {
   ThenaCharacter,
 } from "../../characters/CelestialCharacters";
 import { IconSearch } from "../../ui/Icons";
+import {
+  TTS_PROVIDER_IDS,
+  TtsProviderId,
+  TtsProviderInfo,
+  formatProviderOptionLabel,
+  formatSpeakTestStatus,
+  normalizeTtsProvider,
+  validateCosyVoiceConfig,
+} from "../../../utils/ttsProviderUi";
 
 export type SettingsCategory =
   | "general"
@@ -53,7 +62,7 @@ interface SettingsPageProps {
 }
 
 const CATEGORIES: Array<{ id: SettingsCategory; label: string; keywords: string }> = [
-  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault" },
+  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault voice tts piper cosyvoice whisper" },
   { id: "models", label: "Models & Hardware", keywords: "ollama local cloud openrouter gemini vram gpu ram policy" },
   { id: "agents", label: "Agents & Permissions", keywords: "role scholar architect advisor companion subagent rbac" },
   { id: "mcp", label: "External Tools (MCP)", keywords: "mcp server stdio sandbox tools" },
@@ -114,6 +123,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [voiceOutputDev, setVoiceOutputDev] = useState<string>("");
   const [voiceId, setVoiceId] = useState<string>("af_heart");
   const [voiceSpeed, setVoiceSpeed] = useState<number>(1.0);
+  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>("builtin");
+  const [ttsProvidersInfo, setTtsProvidersInfo] = useState<TtsProviderInfo[]>([]);
+  const [piperBinaryPath, setPiperBinaryPath] = useState<string>("piper");
+  const [piperModelPath, setPiperModelPath] = useState<string>("");
+  const [cosyvoiceHost, setCosyvoiceHost] = useState<string>("127.0.0.1");
+  const [cosyvoicePort, setCosyvoicePort] = useState<string>("50000");
   const [sttModelSize, setSttModelSize] = useState<string>("base");
   const [sttDevice, setSttDevice] = useState<string>("cpu");
   const [sttModelCached, setSttModelCached] = useState<boolean | null>(null);
@@ -172,10 +187,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         setTgRunning(Boolean(res?.running));
       } catch {}
       try {
-        const [devs, vRes, vCfg] = await Promise.all([
+        const [devs, vRes, vCfg, ttsProvRes] = await Promise.all([
           invoke<{ input_devices?: Array<{ index: number; name: string }>; output_devices?: Array<{ index: number; name: string }> }>("list_audio_devices"),
           invoke<{ kokoro_voices?: Array<{ id: string; name: string; engine: string }>; sapi5_voices?: Array<{ id: string; name: string; engine: string }> }>("list_voices"),
-          invoke<{ input_device?: number | null; output_device?: number | null; tts_voice?: string; tts_speed?: number; companion_voices?: Record<string, string>; stt_model_size?: string; stt_device?: string; stt_model_cached?: boolean; stt_model_sizes?: string[]; cuda_available?: boolean }>("get_voice_settings"),
+          invoke<{ input_device?: number | null; output_device?: number | null; tts_voice?: string; tts_speed?: number; tts_provider?: string; piper_binary_path?: string; piper_model_path?: string; cosyvoice_host?: string; cosyvoice_port?: number; companion_voices?: Record<string, string>; stt_model_size?: string; stt_device?: string; stt_model_cached?: boolean; stt_model_sizes?: string[]; cuda_available?: boolean }>("get_voice_settings"),
+          invoke<{ providers?: TtsProviderInfo[]; active_provider?: string }>("list_tts_providers").catch(() => null),
         ]);
         setAudioInputs(devs?.input_devices || []);
         setAudioOutputs(devs?.output_devices || []);
@@ -184,6 +200,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         if (vCfg?.output_device !== undefined && vCfg?.output_device !== null) setVoiceOutputDev(String(vCfg.output_device));
         if (vCfg?.tts_voice) setVoiceId(vCfg.tts_voice);
         if (typeof vCfg?.tts_speed === "number") setVoiceSpeed(vCfg.tts_speed);
+        if (vCfg?.tts_provider) setTtsProvider(normalizeTtsProvider(vCfg.tts_provider));
+        if (typeof vCfg?.piper_binary_path === "string" && vCfg.piper_binary_path) setPiperBinaryPath(vCfg.piper_binary_path);
+        if (typeof vCfg?.piper_model_path === "string") setPiperModelPath(vCfg.piper_model_path);
+        if (typeof vCfg?.cosyvoice_host === "string" && vCfg.cosyvoice_host) setCosyvoiceHost(vCfg.cosyvoice_host);
+        if (typeof vCfg?.cosyvoice_port === "number" && Number.isFinite(vCfg.cosyvoice_port)) setCosyvoicePort(String(vCfg.cosyvoice_port));
+        if (Array.isArray(ttsProvRes?.providers)) setTtsProvidersInfo(ttsProvRes.providers);
         if (vCfg?.companion_voices) setCompanionVoices((prev) => ({ ...prev, ...vCfg.companion_voices }));
         if (vCfg?.stt_model_size) setSttModelSize(vCfg.stt_model_size);
         if (vCfg?.stt_device) setSttDevice(vCfg.stt_device);
@@ -196,12 +218,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     });
   }, [daemonConnected]);
 
+  const refreshTtsProviders = async () => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<{ providers?: TtsProviderInfo[]; active_provider?: string }>("list_tts_providers");
+      if (Array.isArray(res?.providers)) {
+        setTtsProvidersInfo(res.providers);
+      }
+    } catch {}
+  };
+
   const saveVoiceUpdates = async (updates: Record<string, unknown>) => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ stt_model_cached?: boolean }>("update_voice_settings", { updates });
+      const res = await invoke<{ stt_model_cached?: boolean; tts_provider?: string }>("update_voice_settings", { updates });
       if (typeof res?.stt_model_cached === "boolean") setSttModelCached(res.stt_model_cached);
+      if (res?.tts_provider) setTtsProvider(normalizeTtsProvider(res.tts_provider));
+      if (
+        "tts_provider" in updates ||
+        "piper_binary_path" in updates ||
+        "piper_model_path" in updates ||
+        "cosyvoice_host" in updates ||
+        "cosyvoice_port" in updates
+      ) {
+        await refreshTtsProviders();
+      }
       setVoiceStatus("Voice settings saved.");
     } catch (err) {
       setVoiceStatus(`Failed to save voice settings: ${String(err)}`);
@@ -270,12 +313,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setVoiceStatus("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ duration_ms?: number }>("speak_test", {
+      const res = await invoke<{
+        duration_ms?: number;
+        provider_used?: string;
+        fallback_used?: boolean;
+        detail?: string;
+      }>("speak_test", {
         voice: voiceId,
         speed: voiceSpeed,
         outputDevice: voiceOutputDev ? Number(voiceOutputDev) : null,
       });
-      setVoiceStatus(`Test voice played (${Math.round(res?.duration_ms || 0)} ms).`);
+      setVoiceStatus(formatSpeakTestStatus(res));
     } catch (err) {
       setVoiceStatus(`Test voice error: ${String(err)}`);
     } finally {
@@ -663,6 +711,114 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     ))}
                   </select>
                 </div>
+
+                <div className="setting-control-row">
+                  <div className="control-label-box">
+                    <span className="control-name">TTS provider</span>
+                    <span className="control-sub">Built-in Kokoro/SAPI5, optional local Piper CLI, or loopback CosyVoice</span>
+                  </div>
+                  <select
+                    aria-label="TTS provider"
+                    className="hotkey-display"
+                    value={ttsProvider}
+                    onChange={(e) => {
+                      const next = normalizeTtsProvider(e.target.value);
+                      setTtsProvider(next);
+                      void saveVoiceUpdates({ tts_provider: next });
+                    }}
+                  >
+                    {TTS_PROVIDER_IDS.map((id) => (
+                      <option key={id} value={id}>
+                        {formatProviderOptionLabel(id, ttsProvidersInfo)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {ttsProvider === "piper" && (
+                  <div className="setting-control-row" style={{ gap: "8px", flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      aria-label="Piper binary path"
+                      className="hotkey-display"
+                      placeholder="piper"
+                      value={piperBinaryPath}
+                      onChange={(e) => setPiperBinaryPath(e.target.value)}
+                      style={{ minWidth: "150px", flex: "1 1 150px" }}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Piper model path"
+                      className="hotkey-display"
+                      placeholder="Path to Piper .onnx model"
+                      value={piperModelPath}
+                      onChange={(e) => setPiperModelPath(e.target.value)}
+                      style={{ minWidth: "220px", flex: "2 1 220px" }}
+                    />
+                    <button
+                      type="button"
+                      className="caelus-chip"
+                      onClick={() =>
+                        void saveVoiceUpdates({
+                          piper_binary_path: piperBinaryPath.trim() || "piper",
+                          piper_model_path: piperModelPath.trim(),
+                        })
+                      }
+                    >
+                      Save Piper Config
+                    </button>
+                  </div>
+                )}
+                {ttsProvider === "cosyvoice" && (
+                  <div className="setting-control-row" style={{ gap: "8px", flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      aria-label="CosyVoice host"
+                      className="hotkey-display"
+                      placeholder="127.0.0.1"
+                      value={cosyvoiceHost}
+                      onChange={(e) => setCosyvoiceHost(e.target.value)}
+                      style={{ minWidth: "150px", flex: "2 1 150px" }}
+                    />
+                    <input
+                      type="text"
+                      aria-label="CosyVoice port"
+                      className="hotkey-display"
+                      placeholder="50000"
+                      value={cosyvoicePort}
+                      onChange={(e) => setCosyvoicePort(e.target.value)}
+                      style={{ width: "100px" }}
+                    />
+                    <button
+                      type="button"
+                      className="caelus-chip"
+                      onClick={() => {
+                        const check = validateCosyVoiceConfig(cosyvoiceHost, cosyvoicePort);
+                        if (!check.ok) {
+                          setVoiceStatus(check.error);
+                          return;
+                        }
+                        setCosyvoiceHost(check.host);
+                        setCosyvoicePort(String(check.port));
+                        void saveVoiceUpdates({
+                          cosyvoice_host: check.host,
+                          cosyvoice_port: check.port,
+                        });
+                      }}
+                    >
+                      Save CosyVoice Config
+                    </button>
+                  </div>
+                )}
+                {ttsProvider !== "builtin" &&
+                  ttsProvidersInfo.some(
+                    (p) => p.name.trim().toLowerCase() === ttsProvider && p.available === false,
+                  ) && (
+                    <div className="text-amber" style={{ fontSize: "12px", opacity: 0.85, padding: "4px 2px" }}>
+                      {ttsProvider === "piper"
+                        ? "Piper is not configured or its binary/model was not found; playback will fall back to Built-in until configured."
+                        : "CosyVoice server is offline; playback will fall back to Built-in until it is running locally."}
+                    </div>
+                  )}
 
                 <div className="setting-control-row">
                   <div className="control-label-box">
