@@ -1533,6 +1533,35 @@ def handle_proactive_command(argv: list[str]) -> int:
         client.close()
 
 
+def handle_serve_command(argv: list[str]) -> int:
+    import argparse
+    import os
+    from caelus.gateway.openai_server import CaelusOpenAIServer
+
+    parser = argparse.ArgumentParser(
+        prog="caelus serve",
+        description="Start the local OpenAI-compatible HTTP API gateway",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("CAELUS_SERVE_API_KEY"),
+        help="Optional Bearer API key (defaults to CAELUS_SERVE_API_KEY env var)",
+    )
+    args = parser.parse_args(argv)
+    server = CaelusOpenAIServer(host=args.host, port=args.port, api_key=args.api_key)
+    bound_host, bound_port = server.server_address
+    print(f"CAELUS OpenAI-compatible gateway listening on http://{bound_host}:{bound_port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def handle_mcp_command(argv: list[str]) -> int:
     import argparse
     from caelus.ipc.client import NamedPipeClient, PipeConnectionError
@@ -1754,6 +1783,12 @@ def main():
 
     if len(sys.argv) > 1 and sys.argv[1] == "mcp":
         code = handle_mcp_command(sys.argv[2:])
+        if code != 0:
+            sys.exit(code)
+        return
+
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        code = handle_serve_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return

@@ -15,7 +15,7 @@ def main():
     }
     subcommands = {
         "daemon", "chat", "ask", "repl", "cli", "backup",
-        "voice", "proactive", "mcp", "kg", "skills", "memory", "browser", "diagnostics",
+        "voice", "proactive", "mcp", "serve", "kg", "skills", "memory", "browser", "diagnostics",
     }
     args_set = set(sys.argv[1:])
 
