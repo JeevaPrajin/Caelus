@@ -2062,6 +2062,30 @@ class ToolExecutor:
         )
 
 
+_VALID_SWARM_ROLES = frozenset({"architect", "scholar", "advisor", "companion"})
+_VALID_SWARM_COMPANIONS = frozenset({"satura", "thena", "luna", "orbita"})
+
+
+def _coerce_swarm_role(raw_role: Any) -> str:
+    """Coerces small-model role strings into one of the four canonical specialist roles."""
+    cleaned = str(raw_role or "").strip().lower()
+    if cleaned in _VALID_SWARM_ROLES:
+        return cleaned
+    if any(tok in cleaned for tok in ("research", "search", "analyst")):
+        return "scholar"
+    if any(tok in cleaned for tok in ("plan", "review")):
+        return "advisor"
+    if "chat" in cleaned:
+        return "companion"
+    return "architect"
+
+
+def _coerce_swarm_companion(raw_companion: Any) -> str:
+    """Coerces companion_id to a valid companion persona, defaulting to 'satura'."""
+    cleaned = str(raw_companion or "").strip().lower()
+    return cleaned if cleaned in _VALID_SWARM_COMPANIONS else "satura"
+
+
 def _normalize_swarm_args(arguments: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
     """Validates and normalizes run_swarm arguments for small local models."""
     raw_tasks = arguments.get("tasks")
@@ -2086,8 +2110,8 @@ def _normalize_swarm_args(arguments: Dict[str, Any]) -> Tuple[List[Dict[str, Any
             raise ValueError(f"tasks[{idx - 1}].prompt must be a non-empty string.")
         entry: Dict[str, Any] = {
             "task_id": str(item.get("task_id") or "").strip() or f"worker-{idx}",
-            "role_id": str(item.get("role_id") or "").strip() or "architect",
-            "companion_id": str(item.get("companion_id") or "").strip() or "caelus",
+            "role_id": _coerce_swarm_role(item.get("role_id")),
+            "companion_id": _coerce_swarm_companion(item.get("companion_id")),
             "prompt": prompt,
         }
         if "timeout_s" in item and item["timeout_s"] is not None:

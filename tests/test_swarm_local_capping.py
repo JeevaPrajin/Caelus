@@ -183,7 +183,9 @@ async def test_swarm_supervisor_runner_passes_short_context_slice() -> None:
     assert facts == []
     assert len(captured_specs) == 1
     ctx = captured_specs[0].context_slice
-    assert ctx == "Swarm worker worker-1 (caelus/architect)."
+    assert ctx == "Focus strictly on the objective above."
+    assert "caelus" not in ctx.lower()
+    assert "swarm worker" not in ctx.lower()
     assert "\n" not in ctx
     assert len(ctx) < len(full_sys_prompt) // 4
 
@@ -262,3 +264,73 @@ async def test_run_companion_swarm_defaults_timeout_90_and_passes_user_name(monk
     assert captured_init["user_name"] == "Sudhan"
     assert len(captured_specs) == 1
     assert captured_specs[0].timeout_s == 90.0
+
+
+@pytest.mark.asyncio
+async def test_firewall_run_swarm_coerces_hallucinated_role_and_companion(tmp_path: Path) -> None:
+    captured_tasks: List[Dict[str, Any]] = []
+
+    async def _fake_swarm(
+        tasks: List[Dict[str, Any]],
+        max_concurrency: int = 3,
+        parent_session_id: str = "swarm",
+    ) -> Dict[str, Any]:
+        captured_tasks.extend(tasks)
+        return {
+            "swarm_id": "swarm-coerce",
+            "succeeded": len(tasks),
+            "failed": 0,
+            "total_duration_ms": 5,
+            "outcomes": [],
+            "merged_summary": "ok",
+        }
+
+    fw = ExecutionFirewall(workspace_root=tmp_path)
+    fw.set_swarm_handler(_fake_swarm)
+    await fw.execute_tool(
+        "run_swarm",
+        {
+            "tasks": [
+                {"prompt": "Write file 1", "role_id": "agent_1", "companion_id": "caelus"},
+                {"prompt": "Research topic", "role_id": "researcher", "companion_id": "thena"},
+            ],
+        },
+        session_id="proj-coerce",
+    )
+    assert len(captured_tasks) == 2
+    assert captured_tasks[0]["role_id"] == "architect"
+    assert captured_tasks[0]["companion_id"] == "satura"
+    assert captured_tasks[1]["role_id"] == "scholar"
+    assert captured_tasks[1]["companion_id"] == "thena"
+
+
+@pytest.mark.asyncio
+async def test_swarm_coordinator_emits_swarm_completed_on_invalid_role_id() -> None:
+    events: List[Any] = []
+
+    async def _unused_runner(spec: SwarmWorkerSpec, system_prompt: str, scratchpad: Dict[str, Any]) -> Any:
+        return ("should-not-run", [])
+
+    coord = CompanionSwarmCoordinator(
+        worker_runner=_unused_runner,
+        max_concurrency=2,
+        on_event=events.append,
+    )
+    result = await coord.run(
+        [
+            SwarmWorkerSpec(
+                task_id="bad-1",
+                companion_id="satura",
+                role_id="nonexistent_role",
+                prompt="Do work",
+            )
+        ],
+        swarm_id="swarm-bad-role",
+    )
+    assert result.failed == 1
+    assert result.succeeded == 0
+    assert result.outcomes[0].status == "failed"
+    ev_types = [e.event_type for e in events]
+    assert ev_types[0] == "swarm_started"
+    assert "worker_failed" in ev_types
+    assert ev_types[-1] == "swarm_completed"

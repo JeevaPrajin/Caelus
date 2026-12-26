@@ -1060,14 +1060,19 @@ class NamedPipeServer:
                 fut = None
                 try:
                     loop = self._ensure_loop()
-                    fut = asyncio.run_coroutine_threadsafe(
-                        self.core_service.run_companion_swarm(
-                            tasks=raw_tasks,
-                            max_concurrency=max_conc,
-                            parent_session_id=psid,
-                        ),
-                        loop,
-                    )
+
+                    async def _run_with_ctx() -> Any:
+                        tok = _CURRENT_TURN_CTX.set((stream, psid))
+                        try:
+                            return await self.core_service.run_companion_swarm(
+                                tasks=raw_tasks,
+                                max_concurrency=max_conc,
+                                parent_session_id=psid,
+                            )
+                        finally:
+                            _CURRENT_TURN_CTX.reset(tok)
+
+                    fut = asyncio.run_coroutine_threadsafe(_run_with_ctx(), loop)
                     res = fut.result(timeout=180.0)
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except TimeoutError:

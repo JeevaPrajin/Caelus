@@ -102,14 +102,14 @@ async def test_firewall_executes_run_swarm_normalizes_and_formats(tmp_path: Path
     assert captured["tasks"][0] == {
         "task_id": "worker-1",
         "role_id": "architect",
-        "companion_id": "caelus",
+        "companion_id": "satura",
         "prompt": "Write mr_robot_1.md",
     }
     assert "allowed_tools" not in captured["tasks"][0]
     assert captured["tasks"][1] == {
         "task_id": "custom-2",
         "role_id": "scholar",
-        "companion_id": "caelus",
+        "companion_id": "satura",
         "prompt": "Write mr_robot_2.md",
     }
     assert "swarm-test01 completed" in out

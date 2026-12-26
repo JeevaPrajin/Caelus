@@ -164,7 +164,7 @@ class CompanionSwarmCoordinator:
             task_spec = SubagentTaskSpec(
                 target_role=spec.role_id,
                 objective=spec.prompt,
-                context_slice=f"Swarm worker {spec.task_id} ({spec.companion_id}/{spec.role_id}).",
+                context_slice="Focus strictly on the objective above.",
                 companion_id=spec.companion_id,
                 timeout_seconds=spec.timeout_s,
             )
@@ -221,9 +221,6 @@ class CompanionSwarmCoordinator:
         sem: asyncio.Semaphore,
     ) -> SwarmWorkerOutcome:
         scratchpad: Dict[str, Any] = {}
-        companion = get_companion(spec.companion_id)
-        role = get_specialist_role(spec.role_id)
-        system_prompt = compose_system_prompt(companion, role, user_name=self._user_name)
 
         async with sem:
             await self._emit(
@@ -237,6 +234,9 @@ class CompanionSwarmCoordinator:
             )
             t0 = time.perf_counter()
             try:
+                companion = get_companion(spec.companion_id)
+                role = get_specialist_role(spec.role_id)
+                system_prompt = compose_system_prompt(companion, role, user_name=self._user_name)
                 raw_out, raw_facts = await asyncio.wait_for(
                     runner(spec, system_prompt, scratchpad),
                     timeout=max(0.01, float(spec.timeout_s)),
@@ -327,11 +327,20 @@ class CompanionSwarmCoordinator:
         )
 
         sem = asyncio.Semaphore(self.max_concurrency)
-        outcomes = list(
-            await asyncio.gather(
-                *(self._run_worker(spec, swarm_id=sid, runner=runner, sem=sem) for spec in specs)
+        try:
+            outcomes = list(
+                await asyncio.gather(
+                    *(self._run_worker(spec, swarm_id=sid, runner=runner, sem=sem) for spec in specs)
+                )
             )
-        )
+        except BaseException as exc:
+            await self._emit(
+                event_type="swarm_completed",
+                swarm_id=sid,
+                status="failed",
+                detail=str(exc) or exc.__class__.__name__,
+            )
+            raise
 
         total_ms = int((time.perf_counter() - t0) * 1000.0)
         succeeded = sum(1 for o in outcomes if o.status == "completed")

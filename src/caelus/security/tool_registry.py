@@ -445,8 +445,14 @@ class ToolRegistry:
                             "properties": {
                                 "prompt": {"type": "string"},
                                 "task_id": {"type": "string"},
-                                "role_id": {"type": "string"},
-                                "companion_id": {"type": "string"},
+                                "role_id": {
+                                    "type": "string",
+                                    "enum": ["architect", "scholar", "advisor", "companion"],
+                                },
+                                "companion_id": {
+                                    "type": "string",
+                                    "enum": ["satura", "thena", "luna", "orbita"],
+                                },
                             },
                             "additionalProperties": True,
                         },
