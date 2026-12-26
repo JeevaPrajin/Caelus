@@ -226,6 +226,8 @@ TIER_1_TOOLS: Set[str] = {
     "browser_extract",
     "browser_close",
     "ocr_screen_region",
+    "web_search",
+    "run_swarm",
 }
 
 TIER_2_TOOLS: Set[str] = {
@@ -275,14 +277,19 @@ _RESEARCH_BASE_TOOLS: FrozenSet[str] = frozenset({
 
 _RESEARCH_SPECIFIC_TOOLS: FrozenSet[str] = frozenset({
     "search_obsidian_vault", "query_knowledge_graph", "search_local_history",
-    "http_fetch", "browser_navigate", "browser_inspect", "browser_extract",
-    "write_obsidian_note", "tool_search", "call_deferred_tool",
+    "web_search", "http_fetch", "browser_navigate", "browser_inspect", "browser_extract",
+    "write_obsidian_note", "run_swarm", "tool_search", "call_deferred_tool",
 })
 
 _INTENT_TOOL_SETS: Dict[str, FrozenSet[str]] = {
+    "chat": frozenset({"web_search"}),
+    "swarm": frozenset({
+        "run_swarm", "list_directory", "read_file", "write_file",
+        "grep_search", "glob_files", "web_search", "request_tools",
+    }),
     "coding": _BASE_ADDITIVE_TOOLS | frozenset({
         "edit_file", "grep_search", "find_symbols", "get_file_outline",
-        "run_build_tests", "powershell_exec", "tool_search", "call_deferred_tool",
+        "run_build_tests", "powershell_exec", "web_search", "run_swarm", "tool_search", "call_deferred_tool",
     }),
     "desktop": _BASE_ADDITIVE_TOOLS | frozenset({
         "uia_inspect_window", "screen_som_annotate", "uia_click_mark",
@@ -295,7 +302,7 @@ _INTENT_TOOL_SETS: Dict[str, FrozenSet[str]] = {
     "default": _BASE_ADDITIVE_TOOLS | frozenset({
         "edit_file", "grep_search", "search_obsidian_vault", "query_knowledge_graph",
         "search_local_history", "powershell_exec", "run_build_tests",
-        "http_fetch", "tool_search", "call_deferred_tool",
+        "web_search", "http_fetch", "run_swarm", "tool_search", "call_deferred_tool",
     }),
 }
 
@@ -358,6 +365,8 @@ def classify_tool_intent(prompt: str, role_id: Optional[str] = None) -> str:
     text = (prompt or "").strip().lower()
     if not text or is_strict_small_talk(text):
         return "chat"
+    if re.search(r"\bswarm\b|\bparallel\s+agents?\b|\bmulti[- ]agent\b|\bin\s+parallel\b", text):
+        return "swarm"
     if _has_any_word(text, ("click", "screenshot", "screen", "window", "clipboard", "hotkey", "scroll", "drag", "notepad", "type into", "calculator", "calc")):
         return "desktop"
     is_web_open = bool(
@@ -373,6 +382,8 @@ def classify_tool_intent(prompt: str, role_id: Optional[str] = None) -> str:
         or re.search(r"(?:[a-z]:\\|[\w.-]+[/\\][\w.-]+)", text)
         or _has_any_word(text, ("folder", "directory", "dir", "path"))
     )
+    if not has_filename and _has_any_word(text, ("search the web", "web search", "search online", "look up", "latest news", "google")):
+        return "research_files" if has_path_or_folder else "research"
     if has_filename or _has_any_word(text, ("code", "refactor", "pytest", "cargo", "git", "bug", "debug", "build", "edit", "file", "test", "script", "python")):
         return "coding"
     if _has_any_word(text, ("obsidian", "vault", "note", "notes", "research", "paper", "browse", "website", "url", "search", "wikipedia")):
@@ -951,6 +962,8 @@ class PolicyAuthorizer:
             "search_obsidian_vault",
             "query_knowledge_graph",
             "write_obsidian_note",
+            "web_search",
+            "run_swarm",
             "http_fetch",
             "browser_navigate",
             "browser_inspect",
@@ -1415,6 +1428,8 @@ class ToolExecutor:
                 "search_obsidian_vault",
                 "query_knowledge_graph",
                 "write_obsidian_note",
+                "web_search",
+                "run_swarm",
                 "http_fetch",
                 "browser_navigate",
                 "browser_inspect",
@@ -1743,6 +1758,35 @@ class ToolExecutor:
                 excluded_apps=excluded_apps,
             )
 
+        if tool_name == "run_swarm":
+            if _is_quarantined():
+                raise PermissionDeniedError("run_swarm is blocked while Core Quarantine Mode is active.")
+            handler = getattr(self._firewall, "swarm_handler", None) if self._firewall is not None else None
+            if handler is None:
+                return "Error: run_swarm is unavailable because no swarm handler is wired."
+            try:
+                norm_tasks, max_conc = _normalize_swarm_args(arguments)
+            except ValueError as exc:
+                return f"Error: invalid run_swarm arguments — {exc}"
+            res = handler(
+                tasks=norm_tasks,
+                max_concurrency=max_conc,
+                parent_session_id=session_id,
+            )
+            if hasattr(res, "__await__"):
+                res = await res
+            return _format_swarm_result(res)
+
+        if tool_name == "web_search":
+            if _is_quarantined():
+                raise PermissionDeniedError("web_search is blocked while Core Quarantine Mode is active.")
+            from caelus.tools.web_search import format_web_search_results, web_search
+            payload = await web_search(
+                query=str(arguments["query"]),
+                max_results=int(arguments.get("max_results", 5)),
+            )
+            return format_web_search_results(payload)
+
         if tool_name == "http_fetch":
             if _is_quarantined():
                 raise PermissionDeniedError("http_fetch is blocked while Core Quarantine Mode is active.")
@@ -2018,6 +2062,68 @@ class ToolExecutor:
         )
 
 
+def _normalize_swarm_args(arguments: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """Validates and normalizes run_swarm arguments for small local models."""
+    raw_tasks = arguments.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("'tasks' must be a non-empty list of 1 to 6 task objects.")
+    if len(raw_tasks) > 6:
+        raise ValueError(f"'tasks' count {len(raw_tasks)} exceeds maximum allowed (6).")
+    raw_conc = arguments.get("max_concurrency", 2)
+    if raw_conc is None:
+        max_conc = 2
+    elif isinstance(raw_conc, bool) or not isinstance(raw_conc, int):
+        raise ValueError("'max_concurrency' must be an integer between 1 and 4.")
+    else:
+        max_conc = max(1, min(raw_conc, 4))
+
+    norm: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_tasks, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"tasks[{idx - 1}] must be an object.")
+        prompt = str(item.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError(f"tasks[{idx - 1}].prompt must be a non-empty string.")
+        entry: Dict[str, Any] = {
+            "task_id": str(item.get("task_id") or "").strip() or f"worker-{idx}",
+            "role_id": str(item.get("role_id") or "").strip() or "architect",
+            "companion_id": str(item.get("companion_id") or "").strip() or "caelus",
+            "prompt": prompt,
+        }
+        if "timeout_s" in item and item["timeout_s"] is not None:
+            entry["timeout_s"] = item["timeout_s"]
+        norm.append(entry)
+    return norm, max_conc
+
+
+def _format_swarm_result(result: Any) -> str:
+    """Formats a SwarmResult dict into concise readable text for the LLM."""
+    if not isinstance(result, dict):
+        return str(result)
+    swarm_id = str(result.get("swarm_id") or "swarm")
+    succeeded = int(result.get("succeeded") or 0)
+    failed = int(result.get("failed") or 0)
+    duration_ms = int(result.get("total_duration_ms") or 0)
+    status = "completed" if failed == 0 else ("partial" if succeeded > 0 else "failed")
+    lines = [
+        f"Swarm {swarm_id} {status} ({succeeded} succeeded, {failed} failed, {duration_ms} ms)."
+    ]
+    for outcome in result.get("outcomes") or []:
+        if not isinstance(outcome, dict):
+            continue
+        tid = str(outcome.get("task_id") or "worker")
+        role = str(outcome.get("role_id") or "architect")
+        comp = str(outcome.get("companion_id") or "caelus")
+        st = str(outcome.get("status") or "unknown")
+        err = f" — {outcome['error']}" if outcome.get("error") else ""
+        lines.append(f"- {tid} [{comp}/{role}]: {st}{err}")
+    merged = str(result.get("merged_summary") or "").strip()
+    if merged:
+        lines.append("")
+        lines.append(merged)
+    return "\n".join(lines)
+
+
 class ExecutionFirewall:
     """Central Security Firewall orchestrating capability validation, path authorization, tiered human approval, process sandboxing, and HMAC audit chaining."""
 
@@ -2041,6 +2147,7 @@ class ExecutionFirewall:
         self.user_sid = user_sid
         self.config = config
         self.on_guide_annotation: Optional[Callable[[Dict[str, Any]], Any]] = None
+        self.swarm_handler: Optional[Callable[..., Any]] = None
         self._desktop_control_mode_override: Optional[str] = None
         self.registry = registry or ToolRegistry.create_default()
         self.path_guard = path_guard or WindowsPathGuard(workspace_root=self.workspace_root)
@@ -2084,6 +2191,10 @@ class ExecutionFirewall:
             workspace_root=self.workspace_root,
             path_guard=self.path_guard,
         )
+
+    def set_swarm_handler(self, handler: Optional[Callable[..., Any]]) -> None:
+        """Registers the async service handler used by the run_swarm tool."""
+        self.swarm_handler = handler
 
     def get_desktop_control_mode(self) -> str:
         """Returns active desktop control mode: drive, guide, or dry_run."""
@@ -2229,8 +2340,6 @@ class ExecutionFirewall:
         task_intent: Optional[str] = None,
     ):
         """Returns authorized ToolDefinitions filtered by task intent, deferred status, quarantine mode, and RBAC."""
-        if task_intent == "chat":
-            return []
         if task_intent in _INTENT_TOOL_SETS:
             allowed_intent = _INTENT_TOOL_SETS[task_intent]
             defs = [
@@ -2260,6 +2369,8 @@ class ExecutionFirewall:
                 "search_obsidian_vault",
                 "query_knowledge_graph",
                 "write_obsidian_note",
+                "web_search",
+                "run_swarm",
                 "http_fetch",
                 "browser_navigate",
                 "browser_inspect",
@@ -2407,7 +2518,7 @@ class ExecutionFirewall:
                 except (PathSecurityViolationError, ValueError) as exc:
                     raise PermissionDeniedError(f"Batch patch pre-write verification failed: {exc}") from exc
 
-            if tool_name in ("tool_search", "request_tools"):
+            if tool_name in ("tool_search", "request_tools", "run_swarm"):
                 result = await self.executor.execute(
                     tool_name,
                     arguments,

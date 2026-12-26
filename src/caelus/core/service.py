@@ -82,6 +82,7 @@ _PROJECT_ONLY_TOOLS = frozenset({
     "run_build_tests",
     "powershell_exec",
     "request_tools",
+    "run_swarm",
 })
 
 _GENERAL_CHAT_EXCLUDED_TOOLS = _PROJECT_ONLY_TOOLS | frozenset({
@@ -457,6 +458,8 @@ class CaelusCoreService:
                 "overlay_guide",
                 dict(preview) if isinstance(preview, dict) else {"preview": str(preview)},
             )
+        if self.firewall is not None and hasattr(self.firewall, "set_swarm_handler"):
+            self.firewall.set_swarm_handler(self.run_companion_swarm)
 
         self.memory_store = memory_store
         self.embedding_engine: Optional[EmbeddingEngine] = None
@@ -1445,6 +1448,8 @@ class CaelusCoreService:
                         "overlay_guide",
                         dict(preview) if isinstance(preview, dict) else {"preview": str(preview)},
                     )
+                if hasattr(self.firewall, "set_swarm_handler"):
+                    self.firewall.set_swarm_handler(self.run_companion_swarm)
         except Exception:
             pass
 
@@ -2035,9 +2040,9 @@ class CaelusCoreService:
         ]
         if chat_mode == "chat":
             parts.append(
-                "Mode: General Conversation Chat. Local project filesystem, shell coding, vault note writing, "
-                "browser/UI automation, and tool discovery tools are disabled in this mode. "
-                "Only read-only memory, Obsidian search/knowledge graph, web fetch (http_fetch), and system metrics tools may be used. "
+                "Mode: General Conversation Chat. Read-only web_search IS available to look up current information online, "
+                "along with read-only memory, Obsidian search/knowledge graph, web fetch (http_fetch), and system metrics tools. "
+                "Local project filesystem, shell coding, vault note writing, browser/UI automation, and tool discovery tools are disabled in this mode. "
                 "If the user asks to inspect, create, or edit project files, write Obsidian vault notes, or drive a browser, "
                 "tell them to start a Project Chat and select a folder (or use the Knowledge page)."
             )

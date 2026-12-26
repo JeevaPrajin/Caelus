@@ -412,6 +412,58 @@ class ToolRegistry:
         ))
 
         self.register(ToolCapability(
+            name="web_search",
+            tier=PermissionTier.TIER_1_READ_ONLY,
+            description="Search the public web for current information, facts, news, or documentation and return titles, URLs, and snippets.",
+            parameters_schema={
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+                },
+                "additionalProperties": False,
+            },
+            deferred=False,
+        ))
+
+        self.register(ToolCapability(
+            name="run_swarm",
+            tier=PermissionTier.TIER_1_READ_ONLY,
+            description="Run 1 to 6 specialized worker agents in parallel to complete a multi-part task (such as writing multiple files or researching several topics at once) and return their combined results.",
+            parameters_schema={
+                "type": "object",
+                "required": ["tasks"],
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "required": ["prompt"],
+                            "properties": {
+                                "prompt": {"type": "string"},
+                                "task_id": {"type": "string"},
+                                "role_id": {"type": "string"},
+                                "companion_id": {"type": "string"},
+                            },
+                            "additionalProperties": True,
+                        },
+                    },
+                    "max_concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "default": 2,
+                    },
+                },
+                "additionalProperties": False,
+            },
+            deferred=False,
+        ))
+
+        self.register(ToolCapability(
             name="uia_click_element",
             tier=PermissionTier.TIER_3_HIGH_IMPACT,
             description="Clicks physical screen coordinates (x, y) via Win32 SendInput with anti-clickjacking guard",

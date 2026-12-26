@@ -32,6 +32,19 @@ LOCAL_MAX_TOOLS = 8
 
 
 _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
+    "chat": (
+        "web_search",
+    ),
+    "swarm": (
+        "run_swarm",
+        "list_directory",
+        "read_file",
+        "write_file",
+        "grep_search",
+        "glob_files",
+        "web_search",
+        "request_tools",
+    ),
     "coding": (
         "read_file",
         "edit_file",
@@ -40,6 +53,7 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "grep_search",
         "glob_files",
         "powershell_exec",
+        "web_search",
         "run_build_tests",
         "find_symbols",
         "get_file_outline",
@@ -61,6 +75,7 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "search_obsidian_vault",
         "query_knowledge_graph",
         "search_local_history",
+        "web_search",
         "http_fetch",
         "read_file",
         "write_obsidian_note",
@@ -73,6 +88,7 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "glob_files",
         "search_obsidian_vault",
         "search_local_history",
+        "web_search",
         "http_fetch",
         "write_file",
         "request_tools",
@@ -85,6 +101,7 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "grep_search",
         "glob_files",
         "powershell_exec",
+        "web_search",
         "search_local_history",
         "http_fetch",
         "request_tools",
@@ -99,7 +116,7 @@ def cap_tools_for_local_tier(
     task_intent: Optional[str] = None,
 ) -> List[Any]:
     """Caps authorized tool definitions for local-4B turns using intent priority while preserving RBAC."""
-    if not tools or tier != "local" or max_tools <= 0 or len(tools) <= max_tools:
+    if not tools or tier != "local" or max_tools <= 0:
         return list(tools)
     priority = _LOCAL_INTENT_PRIORITY.get((task_intent or "default").lower(), _LOCAL_INTENT_PRIORITY["default"])
     rank_map = {name: idx for idx, name in enumerate(priority)}
@@ -210,6 +227,8 @@ _SCHOLAR_ALLOWED: FrozenSet[str] = frozenset({
     "glob_files",
     "find_symbols",
     "get_file_outline",
+    "web_search",
+    "run_swarm",
     "http_fetch",
     "write_obsidian_note",
     "browser_navigate",
@@ -253,6 +272,8 @@ _ADVISOR_ALLOWED: FrozenSet[str] = frozenset({
     "glob_files",
     "find_symbols",
     "get_file_outline",
+    "web_search",
+    "run_swarm",
     "http_fetch",
     "write_obsidian_note",
     "uia_inspect_window",
@@ -297,6 +318,8 @@ _COMPANION_ALLOWED: FrozenSet[str] = frozenset({
     "query_knowledge_graph",
     "grep_search",
     "glob_files",
+    "web_search",
+    "run_swarm",
     "http_fetch",
     "write_obsidian_note",
     "focus_application",
