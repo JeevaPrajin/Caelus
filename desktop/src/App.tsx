@@ -12,6 +12,14 @@ import { KnowledgePage, KnowledgeTab } from "./components/dashboard/pages/Knowle
 import { TasksProjectsPage, TasksTab } from "./components/dashboard/pages/TasksProjectsPage";
 import { IntegrationsPage } from "./components/dashboard/pages/IntegrationsPage";
 import { ContextualInspector } from "./components/dashboard/ContextualInspector";
+import {
+  SwarmProgressStrip,
+  INITIAL_SWARM_STATE,
+  SwarmProgressEventPayload,
+  SwarmProgressState,
+  applySwarmProgressEvent,
+  dismissSwarmState,
+} from "./components/dashboard/SwarmProgressStrip";
 import { CompanionOrb, CompanionVisualState } from "./components/companion/CompanionOrb";
 import { SpeechBubble } from "./components/companion/SpeechBubble";
 import { StateSelector } from "./components/companion/StateSelector";
@@ -41,6 +49,7 @@ export default function App() {
   const [guideOpen, setGuideOpen] = useState(false);
   const [unreadAlerts, setUnreadAlerts] = useState(0);
   const [proactiveToast, setProactiveToast] = useState<{ title: string; body: string } | null>(null);
+  const [swarmState, setSwarmState] = useState<SwarmProgressState>(INITIAL_SWARM_STATE);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [companionVisible, setCompanionVisible] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -469,6 +478,7 @@ export default function App() {
     let unlistenPinBtw: (() => void) | undefined;
     let unlistenAbort: (() => void) | undefined;
     let unlistenProactive: (() => void) | undefined;
+    let unlistenSwarm: (() => void) | undefined;
 
     const appendBtwPin = (pin: { prompt?: string; reply?: string }) => {
       const promptText = pin?.prompt;
@@ -569,6 +579,13 @@ export default function App() {
           if (cancelled) { uProactive(); return; }
           unlistenProactive = uProactive;
 
+          const uSwarm = await listen<SwarmProgressEventPayload>("caelus://swarm-progress", (e) => {
+            if (cancelled) return;
+            setSwarmState((prev) => applySwarmProgressEvent(prev, e.payload));
+          });
+          if (cancelled) { uSwarm(); return; }
+          unlistenSwarm = uSwarm;
+
           // Flush any approvals that arrived while main window was closed/booting
           const { invoke } = await import("@tauri-apps/api/core");
           invoke<Array<{
@@ -645,6 +662,7 @@ export default function App() {
       if (unlistenPinBtw) unlistenPinBtw();
       if (unlistenAbort) unlistenAbort();
       if (unlistenProactive) unlistenProactive();
+      if (unlistenSwarm) unlistenSwarm();
     };
   }, []);
 
@@ -1481,6 +1499,10 @@ export default function App() {
 
         {/* Dynamic Route Viewport (4 Calm Destinations) */}
         <main className="dashboard-viewport">
+          <SwarmProgressStrip
+            state={swarmState}
+            onDismiss={() => setSwarmState(dismissSwarmState())}
+          />
           {proactiveToast && (
             <div
               className="card-cockpit"

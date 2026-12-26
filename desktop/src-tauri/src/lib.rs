@@ -772,6 +772,23 @@ async fn delegate_subtasks(
 }
 
 #[tauri::command]
+async fn run_companion_swarm(
+    state: State<'_, AppState>,
+    tasks: serde_json::Value,
+    max_concurrency: Option<u32>,
+    parent_session_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut params = serde_json::json!({
+        "tasks": tasks,
+        "parent_session_id": parent_session_id.unwrap_or_else(|| "desktop-client".to_string()),
+    });
+    if let Some(mc) = max_concurrency {
+        params["max_concurrency"] = serde_json::json!(mc.clamp(1, 4));
+    }
+    call_daemon_rpc(&state, "caelus.run_swarm", params, 180).await
+}
+
+#[tauri::command]
 async fn get_usage_summary(state: State<'_, AppState>, since_ts: Option<f64>) -> Result<serde_json::Value, String> {
     call_daemon_rpc(
         &state,
@@ -2523,6 +2540,9 @@ pub fn run() {
                                         "PROACTIVE_NOTIFICATION" | "proactive_notification" => {
                                             let _ = app_handle_push.emit("caelus://proactive-notification", data.clone());
                                         }
+                                        "swarm_progress" => {
+                                            let _ = app_handle_push.emit("caelus://swarm-progress", data.clone());
+                                        }
                                         "overlay_guide" => {
                                             let app_ui = app_handle_push.clone();
                                             let guide_val = data.clone();
@@ -2566,7 +2586,7 @@ pub fn run() {
                                                     let _ = ov.show();
                                                 }
 
-                                                let payload = serde_json::json!({
+                                                let mut payload = serde_json::json!({
                                                     "mode": guide_val.get("mode").and_then(|v| v.as_str()).unwrap_or("guide"),
                                                     "tool": guide_val.get("tool").and_then(|v| v.as_str()).unwrap_or(""),
                                                     "label": guide_val.get("label").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2575,6 +2595,12 @@ pub fn run() {
                                                     "end_x": local_end_x,
                                                     "end_y": local_end_y,
                                                 });
+                                                if let Some(step) = guide_val.get("step") {
+                                                    payload["step"] = step.clone();
+                                                }
+                                                if let Some(step_index) = guide_val.get("step_index") {
+                                                    payload["step_index"] = step_index.clone();
+                                                }
                                                 let _ = app_ui.emit("caelus://overlay-guide", payload);
                                             });
                                         }
@@ -2670,6 +2696,7 @@ pub fn run() {
             clear_session,
             list_subagent_runs,
             delegate_subtasks,
+            run_companion_swarm,
             get_usage_summary,
             get_resource_status,
             unload_local_model,
