@@ -30,7 +30,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         title="Playwright",
         description="Browser automation, visual inspection, and live UI verification via Playwright MCP.",
         command="npx",
-        args=["-y", "@playwright/mcp@latest"],
+        args=["-y", "@playwright/mcp@0.0.28"],
         required_env=[],
         category="browser",
         requires_workspace=False,
@@ -40,7 +40,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         title="Filesystem",
         description="Scoped local workspace read/write/search access via official filesystem MCP server.",
         command="npx",
-        args=["-y", "@modelcontextprotocol/server-filesystem", "{workspace_root}"],
+        args=["-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "{workspace_root}"],
         required_env=[],
         category="files",
         requires_workspace=True,
@@ -50,7 +50,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         title="GitHub",
         description="Repositories, issues, pull requests, and code search via official GitHub MCP server.",
         command="npx",
-        args=["-y", "@modelcontextprotocol/server-github"],
+        args=["-y", "@modelcontextprotocol/server-github@2025.4.8"],
         required_env=["GITHUB_PERSONAL_ACCESS_TOKEN"],
         category="developer",
         requires_workspace=False,
@@ -92,18 +92,36 @@ def build_mcp_server_entry(
     """Builds a JSON-serializable MCP server config entry with missing-env diagnostics."""
     preset = get_mcp_preset(preset_id)
     ws_str = str(workspace_root).strip() if workspace_root is not None else ""
-    if preset.requires_workspace and not ws_str:
-        raise ValueError(f"MCP preset '{preset.preset_id}' requires 'workspace_root'.")
+    if preset.requires_workspace:
+        if not ws_str:
+            raise ValueError(f"MCP preset '{preset.preset_id}' requires 'workspace_root'.")
+        try:
+            resolved_ws = Path(ws_str).resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Invalid workspace_root '{ws_str}': {exc}") from exc
+        if not resolved_ws.is_dir():
+            raise ValueError(f"workspace_root must be an existing directory: '{resolved_ws}'.")
+        if resolved_ws == resolved_ws.parent:
+            raise ValueError(f"workspace_root cannot be a filesystem root: '{resolved_ws}'.")
+        ws_str = str(resolved_ws)
+        if ws_str.startswith("-"):
+            raise ValueError(f"workspace_root must not start with '-': '{ws_str}'.")
 
     args = [
         arg.replace("{workspace_root}", ws_str) if preset.requires_workspace else arg
         for arg in preset.args
     ]
+    allowed_env = set(preset.required_env)
     env: Dict[str, str] = {}
     if env_overrides:
         for key, value in env_overrides.items():
+            key_str = str(key)
+            if key_str not in allowed_env:
+                raise ValueError(
+                    f"Environment key '{key_str}' is not allowed for preset '{preset.preset_id}'."
+                )
             if value is not None:
-                env[str(key)] = str(value)
+                env[key_str] = str(value)
     missing_env = [key for key in preset.required_env if not env.get(key, "").strip()]
 
     return {

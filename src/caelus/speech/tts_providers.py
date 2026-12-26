@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import math
+import re
 import shutil
 import socket
 import subprocess
@@ -12,6 +15,28 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_TTS_TEXT_CHARS = 8_000
+_DIGITS_RE = re.compile(r"^\d+$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ValueError("Redirects are not permitted.")
+
+
+def _assert_loopback_resolved(host: str, port: int) -> None:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve CosyVoice host '{host}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"CosyVoice host '{host}' resolved to no addresses.")
+    for info in infos:
+        addr = info[4][0]
+        if not ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback:
+            raise ValueError(f"CosyVoice host '{host}' resolved to non-loopback address '{addr}'.")
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_COMPANION_VOICES: Dict[str, str] = {
@@ -151,16 +176,25 @@ class PiperTTSProvider:
         clean_text = str(text or "").strip()
         if not clean_text:
             raise ValueError("TTS text must be non-empty.")
-        resolved = self._resolve_binary() or self.binary_path
+        if len(clean_text) > MAX_TTS_TEXT_CHARS:
+            raise ValueError(f"TTS text exceeds maximum length ({MAX_TTS_TEXT_CHARS} chars).")
+        speed_f = float(speed)
+        if not math.isfinite(speed_f) or not (0.25 <= speed_f <= 4.0):
+            raise ValueError(f"Piper speed must be finite and in [0.25, 4.0], got {speed!r}.")
+        resolved = self._resolve_binary()
+        if resolved is None:
+            raise FileNotFoundError(f"Piper binary not found: {self.binary_path!r}")
         if not self.model_path or not Path(self.model_path).is_file():
             raise FileNotFoundError(f"Piper model file not found: {self.model_path!r}")
 
         cmd = [resolved, "--model", self.model_path, "--output_file", "-"]
         effective_speaker = voice_id if voice_id else (str(self.speaker_id) if self.speaker_id is not None else "")
         if effective_speaker:
+            if not _DIGITS_RE.match(effective_speaker):
+                raise ValueError(f"Piper speaker ID must be numeric digits, got {effective_speaker!r}.")
             cmd.extend(["--speaker", effective_speaker])
-        if speed > 0 and abs(float(speed) - 1.0) > 1e-3:
-            cmd.extend(["--length_scale", f"{1.0 / float(speed):.3f}"])
+        if abs(speed_f - 1.0) > 1e-3:
+            cmd.extend(["--length_scale", f"{1.0 / speed_f:.3f}"])
 
         run_kwargs: Dict[str, Any] = {
             "input": clean_text.encode("utf-8"),
@@ -174,9 +208,12 @@ class PiperTTSProvider:
         runner = self._runner or subprocess.run
         proc = runner(cmd, **run_kwargs)
         if proc.returncode != 0:
-            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:500]
             raise RuntimeError(f"Piper exited with code {proc.returncode}: {err}")
-        audio = bytes(proc.stdout or b"")
+        raw_out = proc.stdout or b""
+        if len(raw_out) > MAX_AUDIO_BYTES:
+            raise RuntimeError(f"Piper audio output exceeds maximum size ({MAX_AUDIO_BYTES} bytes).")
+        audio = bytes(raw_out)
         if not audio:
             raise RuntimeError("Piper produced empty audio output.")
         return TTSSynthesisResult(
@@ -220,9 +257,12 @@ class CosyVoiceTTSProvider:
         if not (1 <= port_num <= 65535):
             raise ValueError(f"CosyVoice port out of range: {port}")
 
+        ep_raw = str(endpoint or "")
+        if any(ch in ep_raw for ch in ("?", "#")) or any(ch.isspace() for ch in ep_raw):
+            raise ValueError(f"Invalid CosyVoice endpoint: {endpoint!r}")
         self.host = norm_host
         self.port = port_num
-        self.endpoint = endpoint if str(endpoint).startswith("/") else f"/{endpoint}"
+        self.endpoint = ep_raw if ep_raw.startswith("/") else f"/{ep_raw}"
         self.default_speaker = str(default_speaker or "satura")
         self.timeout_s = max(1.0, float(timeout_s))
         self.allow_remote = bool(allow_remote)
@@ -254,13 +294,19 @@ class CosyVoiceTTSProvider:
         clean_text = str(text or "").strip()
         if not clean_text:
             raise ValueError("TTS text must be non-empty.")
+        if len(clean_text) > MAX_TTS_TEXT_CHARS:
+            raise ValueError(f"TTS text exceeds maximum length ({MAX_TTS_TEXT_CHARS} chars).")
+        speed_f = float(speed)
+        if not math.isfinite(speed_f) or not (0.25 <= speed_f <= 4.0):
+            raise ValueError(f"CosyVoice speed must be finite and in [0.25, 4.0], got {speed!r}.")
         speaker = voice_id or self.default_speaker
         payload = json.dumps(
             {
                 "tts_text": clean_text,
                 "spk_id": speaker,
-                "speed": float(speed),
-            }
+                "speed": speed_f,
+            },
+            allow_nan=False,
         ).encode("utf-8")
         url = f"{self.base_url}{self.endpoint}"
 
@@ -273,15 +319,23 @@ class CosyVoiceTTSProvider:
                 audio = body
             else:
                 audio = bytes(res)
+            if len(audio) > MAX_AUDIO_BYTES:
+                raise RuntimeError(f"CosyVoice audio output exceeds maximum size ({MAX_AUDIO_BYTES} bytes).")
         else:
+            if not self.allow_remote:
+                _assert_loopback_resolved(self.host, self.port)
             req = urllib.request.Request(
                 url,
                 data=payload,
                 method="POST",
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                audio = bytes(resp.read())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+            with opener.open(req, timeout=self.timeout_s) as resp:
+                raw_data = resp.read(MAX_AUDIO_BYTES + 1)
+                if len(raw_data) > MAX_AUDIO_BYTES:
+                    raise RuntimeError(f"CosyVoice audio output exceeds maximum size ({MAX_AUDIO_BYTES} bytes).")
+                audio = bytes(raw_data)
 
         if not audio:
             raise RuntimeError("CosyVoice produced empty audio output.")

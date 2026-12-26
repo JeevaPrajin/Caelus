@@ -11,6 +11,7 @@ def main():
     cli_flags = {
         "--cli", "-c", "--prompt", "-p", "--offline", "--cloud",
         "--allow-cloud-fallback", "--model", "--fallback", "--voice",
+        "--role", "--companion", "--provider",
         "--help", "-h", "--repl", "--version", "-V", "--standalone", "-s",
     }
     subcommands = {
@@ -22,7 +23,7 @@ def main():
     if (
         args_set.intersection(cli_flags)
         or "--cli" in sys.argv
-        or (len(sys.argv) > 1 and sys.argv[1] in subcommands)
+        or (len(sys.argv) > 1 and sys.argv[1].lower() in subcommands)
     ):
         if "--cli" in sys.argv:
             sys.argv.remove("--cli")

@@ -8,9 +8,11 @@ Enforces DACL isolation to the current user SID and rejects remote clients.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import json
 import logging
+import math
 import msvcrt
 import os
 import sys
@@ -54,6 +56,26 @@ def _safe_int(val: Any, default: int) -> int:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def _safe_float(
+    val: Any,
+    default: Optional[float],
+    min_val: float = 0.0,
+    max_val: float = 1e6,
+) -> Optional[float]:
+    """Coerce val to a finite bounded float, rejecting bool/NaN/inf/out-of-range."""
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError(f"Expected finite number, got {type(val).__name__}.")
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid float parameter: {val!r}") from exc
+    if not math.isfinite(num) or num < min_val or num > max_val:
+        raise ValueError(f"Float parameter {num!r} out of bounds [{min_val}, {max_val}].")
+    return num
 
 # Win32 Named Pipe Constants
 PIPE_ACCESS_DUPLEX = 0x00000003
@@ -183,88 +205,130 @@ class _OverlappedPipeStream:
         self._shutdown_event = kernel32.CreateEventW(None, True, False, None)
         self._write_lock = threading.Lock()
         self._closed = False
-        self._close_lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._active_io = 0
+        self._io_done = threading.Condition(self._io_lock)
+        self._handles_closed = False
+
+    def _begin_io(self) -> Optional[Any]:
+        with self._io_lock:
+            if self._closed or not self._h_pipe:
+                return None
+            self._active_io += 1
+            return self._h_pipe
+
+    def _finalize_handles_locked(self) -> None:
+        if self._handles_closed or self._active_io > 0 or not self._closed:
+            return
+        self._handles_closed = True
+        if self._h_pipe:
+            kernel32.CancelIoEx(self._h_pipe, None)
+            kernel32.DisconnectNamedPipe(self._h_pipe)
+            kernel32.CloseHandle(self._h_pipe)
+            self._h_pipe = None
+        for ev_attr in ("_read_event", "_write_event", "_shutdown_event"):
+            ev = getattr(self, ev_attr, None)
+            if ev:
+                kernel32.CloseHandle(ev)
+                setattr(self, ev_attr, None)
+
+    def _end_io(self) -> None:
+        with self._io_lock:
+            self._active_io = max(0, self._active_io - 1)
+            if self._active_io == 0:
+                self._finalize_handles_locked()
+                self._io_done.notify_all()
 
     def read(self, n: int) -> bytes:
-        if n <= 0 or self._closed:
+        if n <= 0:
             return b""
-        buf = (ctypes.c_ubyte * n)()
-        ov = OVERLAPPED()
-        ov.hEvent = self._read_event
-        kernel32.ResetEvent(self._read_event)
-        bytes_read = wintypes.DWORD(0)
-        ok = kernel32.ReadFile(self._h_pipe, buf, n, ctypes.byref(bytes_read), ctypes.byref(ov))
-        if not ok:
-            err = ctypes.get_last_error()
-            if err != ERROR_IO_PENDING:
-                return b""
-            handles = (wintypes.HANDLE * 2)(self._read_event, self._shutdown_event)
-            wait = kernel32.WaitForMultipleObjects(2, handles, False, INFINITE)
-            if wait == WAIT_OBJECT_0:
-                transferred = wintypes.DWORD(0)
-                if not kernel32.GetOverlappedResult(self._h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
+        h_pipe = self._begin_io()
+        if h_pipe is None:
+            return b""
+        try:
+            buf = (ctypes.c_ubyte * n)()
+            ov = OVERLAPPED()
+            ov.hEvent = self._read_event
+            kernel32.ResetEvent(self._read_event)
+            bytes_read = wintypes.DWORD(0)
+            ok = kernel32.ReadFile(h_pipe, buf, n, ctypes.byref(bytes_read), ctypes.byref(ov))
+            if not ok:
+                err = ctypes.get_last_error()
+                if err != ERROR_IO_PENDING:
                     return b""
-                return bytes(buf[: transferred.value])
-            kernel32.CancelIoEx(self._h_pipe, ctypes.byref(ov))
-            dummy = wintypes.DWORD(0)
-            kernel32.GetOverlappedResult(self._h_pipe, ctypes.byref(ov), ctypes.byref(dummy), True)
-            return b""
-        transferred = wintypes.DWORD(0)
-        if not kernel32.GetOverlappedResult(self._h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
-            return bytes(buf[: bytes_read.value])
-        return bytes(buf[: transferred.value])
+                handles = (wintypes.HANDLE * 2)(self._read_event, self._shutdown_event)
+                wait = kernel32.WaitForMultipleObjects(2, handles, False, INFINITE)
+                if wait == WAIT_OBJECT_0:
+                    transferred = wintypes.DWORD(0)
+                    if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
+                        return b""
+                    return bytes(buf[: transferred.value])
+                kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                dummy = wintypes.DWORD(0)
+                kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(dummy), True)
+                return b""
+            transferred = wintypes.DWORD(0)
+            if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
+                return bytes(buf[: bytes_read.value])
+            return bytes(buf[: transferred.value])
+        finally:
+            self._end_io()
 
     def write(self, data: bytes) -> int:
         if not data:
             return 0
         with self._write_lock:
-            if self._closed:
+            h_pipe = self._begin_io()
+            if h_pipe is None:
                 raise OSError("Pipe stream closed")
-            view = memoryview(data)
-            total = 0
-            while total < len(data):
-                if self._closed:
-                    raise OSError("Pipe stream closed")
-                chunk = bytes(view[total:])
-                c_buf = (ctypes.c_ubyte * len(chunk)).from_buffer_copy(chunk)
-                ov = OVERLAPPED()
-                ov.hEvent = self._write_event
-                kernel32.ResetEvent(self._write_event)
-                written = wintypes.DWORD(0)
-                ok = kernel32.WriteFile(
-                    self._h_pipe, c_buf, len(chunk), ctypes.byref(written), ctypes.byref(ov)
-                )
-                if not ok:
-                    err = ctypes.get_last_error()
-                    if err != ERROR_IO_PENDING:
-                        raise OSError(f"WriteFile failed with error {err}")
-                    handles = (wintypes.HANDLE * 2)(self._write_event, self._shutdown_event)
-                    wait = kernel32.WaitForMultipleObjects(2, handles, False, 5000)
-                    if wait == WAIT_OBJECT_0:
+            try:
+                view = memoryview(data)
+                total = 0
+                while total < len(data):
+                    if self._closed:
+                        raise OSError("Pipe stream closed")
+                    chunk = bytes(view[total:])
+                    c_buf = (ctypes.c_ubyte * len(chunk)).from_buffer_copy(chunk)
+                    ov = OVERLAPPED()
+                    ov.hEvent = self._write_event
+                    kernel32.ResetEvent(self._write_event)
+                    written = wintypes.DWORD(0)
+                    ok = kernel32.WriteFile(
+                        h_pipe, c_buf, len(chunk), ctypes.byref(written), ctypes.byref(ov)
+                    )
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err != ERROR_IO_PENDING:
+                            raise OSError(f"WriteFile failed with error {err}")
+                        handles = (wintypes.HANDLE * 2)(self._write_event, self._shutdown_event)
+                        wait = kernel32.WaitForMultipleObjects(2, handles, False, 5000)
+                        if wait == WAIT_OBJECT_0:
+                            transferred = wintypes.DWORD(0)
+                            if not kernel32.GetOverlappedResult(
+                                h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True
+                            ):
+                                raise OSError(f"GetOverlappedResult(write) failed: {ctypes.get_last_error()}")
+                            total += transferred.value
+                        else:
+                            kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                            dummy = wintypes.DWORD(0)
+                            kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(dummy), True)
+                            raise OSError("Pipe write aborted or timed out")
+                    else:
                         transferred = wintypes.DWORD(0)
-                        if not kernel32.GetOverlappedResult(
-                            self._h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True
-                        ):
-                            raise OSError(f"GetOverlappedResult(write) failed: {ctypes.get_last_error()}")
-                        total += transferred.value
-                    else:
-                        kernel32.CancelIoEx(self._h_pipe, ctypes.byref(ov))
-                        dummy = wintypes.DWORD(0)
-                        kernel32.GetOverlappedResult(self._h_pipe, ctypes.byref(ov), ctypes.byref(dummy), True)
-                        raise OSError("Pipe write aborted or timed out")
-                else:
-                    transferred = wintypes.DWORD(0)
-                    if kernel32.GetOverlappedResult(self._h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
-                        total += transferred.value
-                    else:
-                        total += written.value
-            return total
+                        if kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(transferred), True):
+                            total += transferred.value
+                        else:
+                            total += written.value
+                return total
+            finally:
+                self._end_io()
 
     def flush(self) -> None:
         return None
 
     def close(self) -> None:
-        with self._close_lock:
+        with self._io_lock:
             if self._closed:
                 return
             self._closed = True
@@ -272,14 +336,13 @@ class _OverlappedPipeStream:
                 kernel32.SetEvent(self._shutdown_event)
             if self._h_pipe:
                 kernel32.CancelIoEx(self._h_pipe, None)
-                kernel32.DisconnectNamedPipe(self._h_pipe)
-                kernel32.CloseHandle(self._h_pipe)
-                self._h_pipe = None
-            for ev_attr in ("_read_event", "_write_event", "_shutdown_event"):
-                ev = getattr(self, ev_attr, None)
-                if ev:
-                    kernel32.CloseHandle(ev)
-                    setattr(self, ev_attr, None)
+            deadline = time.monotonic() + 2.0
+            while self._active_io > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._io_done.wait(timeout=remaining)
+            self._finalize_handles_locked()
 
 
 class NamedPipeServer:
@@ -296,6 +359,8 @@ class NamedPipeServer:
         self.user_sid = user_sid or getattr(core_service, "user_sid", None) or get_user_sid()
         self.pipe_name = pipe_name or f"\\\\.\\pipe\\caelus-ipc-{self.user_sid}"
         self._running = False
+        self._stopped = False
+        self._rpc_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="caelus-rpc")
         self._listener_thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = loop
         self._owns_loop: bool = loop is None
@@ -322,6 +387,8 @@ class NamedPipeServer:
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         """Ensures the persistent background asyncio loop is running."""
         with self._lock:
+            if self._stopped:
+                raise RuntimeError("NamedPipeServer is stopped")
             if self._loop is not None and not self._loop.is_closed():
                 return self._loop
             loop = asyncio.new_event_loop()
@@ -556,10 +623,17 @@ class NamedPipeServer:
         else:
             logger.warning("Could not compile security descriptor for SID %s; using default", self.user_sid)
 
+    def _submit_rpc(self, fn: Any) -> None:
+        if self._running:
+            self._rpc_executor.submit(fn)
+        else:
+            fn()
+
     def start(self) -> None:
         """Starts the persistent IPC event loop and background pipe listener thread."""
         if self._running:
             return
+        self._stopped = False
         self._ensure_loop()
         self._running = True
         self._listener_thread = threading.Thread(target=self._listener_loop, daemon=True, name="CaelusPipeListener")
@@ -571,6 +645,7 @@ class NamedPipeServer:
         if not self._running:
             return
         self._running = False
+        self._stopped = True
 
         # Cancel any pending approvals and active turns
         with self._lock:
@@ -624,6 +699,11 @@ class NamedPipeServer:
                     pass
         self._loop = None
         self._loop_thread = None
+
+        try:
+            self._rpc_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
         if kernel32 and self._p_sd:
             try:
@@ -830,17 +910,26 @@ class NamedPipeServer:
             self._handle_dispatch_turn(stream, req_id, params)
 
         elif method == "caelus.clear_session":
-            try:
-                sid = str(params.get("session_id") or "default") if isinstance(params, dict) else "default"
-                loop = self._ensure_loop()
-                asyncio.run_coroutine_threadsafe(
-                    self.core_service.clear_session(sid),
-                    loop,
-                ).result(timeout=15.0)
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": {"cleared": True, "session_id": sid}}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_clear_session() -> None:
+                fut = None
+                try:
+                    sid = str(params.get("session_id") or "default") if isinstance(params, dict) else "default"
+                    loop = self._ensure_loop()
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self.core_service.clear_session(sid),
+                        loop,
+                    )
+                    fut.result(timeout=15.0)
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": {"cleared": True, "session_id": sid}}
+                except TimeoutError:
+                    if fut is not None:
+                        fut.cancel()
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "clear_session timed out"}}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_clear_session)
 
         elif method == "caelus.reset_session_tools":
             try:
@@ -968,24 +1057,30 @@ class NamedPipeServer:
             psid = str(params.get("parent_session_id") or "swarm")
 
             def _run_swarm():
+                fut = None
                 try:
                     loop = self._ensure_loop()
-                    res = asyncio.run_coroutine_threadsafe(
+                    fut = asyncio.run_coroutine_threadsafe(
                         self.core_service.run_companion_swarm(
                             tasks=raw_tasks,
                             max_concurrency=max_conc,
                             parent_session_id=psid,
                         ),
                         loop,
-                    ).result(timeout=180.0)
+                    )
+                    res = fut.result(timeout=180.0)
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except TimeoutError:
+                    if fut is not None:
+                        fut.cancel()
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Swarm timed out after 180s."}}
                 except ValueError as exc:
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
                 except Exception as exc:
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
                 self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
 
-            threading.Thread(target=_run_swarm, daemon=True).start()
+            self._submit_rpc(_run_swarm)
 
         elif method == "caelus.list_models":
             def _run_list_models():
@@ -1528,13 +1623,28 @@ class NamedPipeServer:
             self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
 
         elif method == "caelus.set_obsidian_sync_mode":
-            try:
-                sm = str(params.get("sync_mode") or "auto_watch") if isinstance(params, dict) else "auto_watch"
-                res = self.core_service.set_obsidian_sync_mode(sm)
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_obs_mode() -> None:
+                fut = None
+                try:
+                    sm = str(params.get("sync_mode") or "auto_watch") if isinstance(params, dict) else "auto_watch"
+                    loop = self._ensure_loop()
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self.core_service.set_obsidian_sync_mode(sm),
+                        loop,
+                    )
+                    res = fut.result(timeout=15.0)
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except TimeoutError:
+                    if fut is not None:
+                        fut.cancel()
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "set_obsidian_sync_mode timed out"}}
+                except ValueError as ve:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_obs_mode)
 
         elif method == "caelus.set_role_model":
             try:
@@ -1840,60 +1950,74 @@ class NamedPipeServer:
             threading.Thread(target=_run_tg_update, daemon=True).start()
 
         elif method == "caelus.query_ambient":
-            try:
-                p = params if isinstance(params, dict) else {}
-                since_raw = p.get("since_hours")
-                since_hours = float(since_raw) if since_raw is not None else None
-                res = self.core_service.query_ambient(
-                    query=str(p.get("query") or ""),
-                    limit=max(1, min(_safe_int(p.get("limit"), 10), 100)),
-                    app_filter=p.get("app_filter"),
-                    since_hours=since_hours,
-                )
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_query_ambient() -> None:
+                try:
+                    p = params if isinstance(params, dict) else {}
+                    since_hours = _safe_float(p.get("since_hours"), None, 0.0, 87600.0)
+                    res = self.core_service.query_ambient(
+                        query=str(p.get("query") or ""),
+                        limit=max(1, min(_safe_int(p.get("limit"), 10), 100)),
+                        app_filter=p.get("app_filter"),
+                        since_hours=since_hours,
+                    )
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except ValueError as ve:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_query_ambient)
 
         elif method == "caelus.discover_workflows":
-            try:
-                p = params if isinstance(params, dict) else {}
-                since_raw = p.get("since_hours", 168.0)
-                since_hours = max(0.0, float(since_raw if since_raw is not None else 168.0))
-                res = self.core_service.discover_workflows(
-                    min_occurrences=max(1, min(_safe_int(p.get("min_occurrences"), 3), 50)),
-                    since_hours=since_hours,
-                )
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_discover_workflows() -> None:
+                try:
+                    p = params if isinstance(params, dict) else {}
+                    since_hours = _safe_float(p.get("since_hours"), 168.0, 0.0, 87600.0)
+                    res = self.core_service.discover_workflows(
+                        min_occurrences=max(1, min(_safe_int(p.get("min_occurrences"), 3), 50)),
+                        since_hours=168.0 if since_hours is None else since_hours,
+                    )
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except ValueError as ve:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_discover_workflows)
 
         elif method == "caelus.list_tts_providers":
-            try:
-                res = self.core_service.list_tts_providers()
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_list_tts() -> None:
+                try:
+                    res = self.core_service.list_tts_providers()
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_list_tts)
 
         elif method == "caelus.evaluate_os_event":
-            try:
-                p = params if isinstance(params, dict) else {}
-                ev_payload = p.get("payload") if isinstance(p.get("payload"), dict) else None
-                res = self.core_service.evaluate_os_event(
-                    kind=str(p.get("kind") or ""),
-                    source_app=str(p.get("source_app") or ""),
-                    window_title=str(p.get("window_title") or ""),
-                    summary=str(p.get("summary") or ""),
-                    payload=ev_payload,
-                )
-                payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
-            except ValueError as ve:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
-            except Exception as exc:
-                payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-            self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+            def _run_eval_event() -> None:
+                try:
+                    p = params if isinstance(params, dict) else {}
+                    ev_payload = p.get("payload") if isinstance(p.get("payload"), dict) else None
+                    res = self.core_service.evaluate_os_event(
+                        kind=str(p.get("kind") or ""),
+                        source_app=str(p.get("source_app") or ""),
+                        window_title=str(p.get("window_title") or ""),
+                        summary=str(p.get("summary") or ""),
+                        payload=ev_payload,
+                    )
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except ValueError as ve:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_eval_event)
 
         else:
             err_frame = Frame(

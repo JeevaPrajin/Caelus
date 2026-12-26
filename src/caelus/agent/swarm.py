@@ -142,7 +142,11 @@ class CompanionSwarmCoordinator:
         self._on_event = on_event
         self._user_name = user_name
 
-    def _build_supervisor_runner(self, parent_session_id: str) -> WorkerRunner:
+    def _build_supervisor_runner(
+        self,
+        parent_session_id: str,
+        parent_cancel_token: Optional[Any] = None,
+    ) -> WorkerRunner:
         from caelus.agent.supervisor import SubagentTaskSpec
 
         supervisor = self._supervisor
@@ -152,6 +156,11 @@ class CompanionSwarmCoordinator:
             system_prompt: str,
             scratchpad: Dict[str, Any],
         ) -> Tuple[str, List[str]]:
+            if spec.allowed_tools is not None:
+                raise ValueError(
+                    f"Swarm worker '{spec.task_id}' requested allowed_tools ceiling, "
+                    "which is not supported by SubagentSupervisor yet."
+                )
             task_spec = SubagentTaskSpec(
                 target_role=spec.role_id,
                 objective=spec.prompt,
@@ -159,11 +168,13 @@ class CompanionSwarmCoordinator:
                 companion_id=spec.companion_id,
                 timeout_seconds=spec.timeout_s,
             )
-            res = await supervisor.delegate_subtask(
-                task_spec,
-                parent_session_id=parent_session_id,
-                require_delegation_privilege=False,
-            )
+            call_kwargs: Dict[str, Any] = {
+                "parent_session_id": parent_session_id,
+                "require_delegation_privilege": False,
+            }
+            if parent_cancel_token is not None:
+                call_kwargs["parent_cancel_token"] = parent_cancel_token
+            res = await supervisor.delegate_subtask(task_spec, **call_kwargs)
             scratchpad["subagent_run_id"] = res.run_id
             if res.status != "completed":
                 raise RuntimeError(res.error or f"Subagent ended with status '{res.status}'")
@@ -292,6 +303,7 @@ class CompanionSwarmCoordinator:
         *,
         swarm_id: Optional[str] = None,
         parent_session_id: str = "swarm",
+        parent_cancel_token: Optional[Any] = None,
     ) -> SwarmResult:
         """Executes worker specs concurrently with isolated scratchpads and aggregates outcomes."""
         if len(specs) > MAX_SWARM_WORKERS:
@@ -300,7 +312,10 @@ class CompanionSwarmCoordinator:
         if runner is None:
             if self._supervisor is None:
                 raise ValueError("CompanionSwarmCoordinator requires worker_runner or supervisor.")
-            runner = self._build_supervisor_runner(parent_session_id)
+            runner = self._build_supervisor_runner(
+                parent_session_id,
+                parent_cancel_token=parent_cancel_token,
+            )
 
         sid = swarm_id or f"swarm-{uuid.uuid4().hex[:10]}"
         t0 = time.perf_counter()

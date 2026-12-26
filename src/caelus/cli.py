@@ -1883,61 +1883,62 @@ def main():
             pass
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "proactive":
+    subcmd = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+    if subcmd == "proactive":
         code = handle_proactive_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "mcp":
+    if subcmd == "mcp":
         code = handle_mcp_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+    if subcmd == "serve":
         code = handle_serve_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "bench":
+    if subcmd == "bench":
         code = handle_bench_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "kg":
+    if subcmd == "kg":
         code = handle_kg_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "skills":
+    if subcmd == "skills":
         code = handle_skills_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "memory":
+    if subcmd == "memory":
         code = handle_memory_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "voice":
+    if subcmd == "voice":
         code = handle_voice_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "browser":
+    if subcmd == "browser":
         code = handle_browser_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "backup":
+    if subcmd == "backup":
         try:
             code = handle_backup_command(sys.argv[2:])
             if code != 0:
@@ -1946,7 +1947,7 @@ def main():
             pass
         return
 
-    if len(sys.argv) > 1 and sys.argv[1] == "diagnostics":
+    if subcmd == "diagnostics":
         try:
             code = handle_diagnostics_command(sys.argv[2:])
             if code != 0:

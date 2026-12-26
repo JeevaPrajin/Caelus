@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sys
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
@@ -25,6 +26,8 @@ MAX_ASK_RESPONSE_CHARS = 64_000
 MAX_SWARM_TASKS = 6
 DEFAULT_SWARM_CONCURRENCY = 3
 MAX_SWARM_CONCURRENCY = 4
+MAX_SWARM_TIMEOUT_S = 120.0
+_ALLOWED_SWARM_TASK_KEYS = frozenset({"prompt", "companion_id", "role_id", "task_id", "timeout_s"})
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -207,7 +210,7 @@ def _optional_int(args: Dict[str, Any], key: str, default: int, minimum: int, ma
 def _sanitize_uia_payload(raw_output: str, window_title: Optional[str]) -> Dict[str, Any]:
     parsed = json.loads(raw_output) if isinstance(raw_output, str) else raw_output
     if not isinstance(parsed, dict):
-        return {"raw": str(raw_output)}
+        raise ValueError("UIA inspection returned non-object payload.")
     title = str(parsed.get("window_title") or "")
     elements = parsed.get("elements")
     safe_elements: List[Dict[str, Any]] = []
@@ -277,9 +280,11 @@ class CaelusMcpServer:
             client = self._client_factory()
             return True, fn(client)
         except (PipeConnectionError, ConnectionError, OSError, TimeoutError) as exc:
-            return False, f"CAELUS daemon is not running or unreachable: {exc}"
+            logger.warning("MCP daemon call unreachable: %s", exc)
+            return False, "CAELUS daemon is not running or unreachable: connection failed."
         except CaelusError as exc:
-            return False, f"CAELUS daemon is not running or unreachable: {exc}"
+            logger.warning("MCP daemon call failed: %s", exc)
+            return False, "CAELUS daemon is not running or unreachable: request failed."
         finally:
             close_fn = getattr(client, "close", None)
             if callable(close_fn):
@@ -310,7 +315,8 @@ class CaelusMcpServer:
             sanitized = _sanitize_uia_payload(raw, window_title)
             return _tool_text_result(sanitized, is_error=False)
         except Exception as exc:
-            return _tool_text_result(f"UIA inspection failed: {exc}", is_error=True)
+            logger.warning("MCP UIA inspection failed: %s", exc)
+            return _tool_text_result("UIA inspection failed.", is_error=True)
 
     def _tool_list_tools(self, args: Dict[str, Any]) -> Dict[str, Any]:
         ok, res = self._run_daemon_call(lambda c: c.list_mcp_tools())
@@ -330,6 +336,7 @@ class CaelusMcpServer:
                     session_id="mcp-server",
                     companion_id=companion,
                     role_id=role,
+                    approval_callback=lambda _req: "deny",
                 )
             ):
                 if idx >= MAX_ASK_CHUNKS or total_chars >= MAX_ASK_RESPONSE_CHARS:
@@ -353,10 +360,34 @@ class CaelusMcpServer:
         for idx, item in enumerate(tasks):
             if not isinstance(item, dict):
                 raise _InvalidParamsError(f"tasks[{idx}] must be an object.")
+            extra_keys = set(item.keys()) - _ALLOWED_SWARM_TASK_KEYS
+            if extra_keys:
+                raise _InvalidParamsError(f"tasks[{idx}] contains unexpected keys: {sorted(extra_keys)}.")
             prompt = item.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 raise _InvalidParamsError(f"tasks[{idx}].prompt must be a non-empty string.")
-            clean_tasks.append(dict(item))
+            clean_prompt = prompt.strip()
+            if len(clean_prompt) > MAX_ASK_PROMPT_CHARS:
+                raise _InvalidParamsError(
+                    f"tasks[{idx}].prompt exceeds maximum length of {MAX_ASK_PROMPT_CHARS} characters."
+                )
+            clean_item: Dict[str, Any] = {"prompt": clean_prompt}
+            for opt_key in ("companion_id", "role_id", "task_id"):
+                if opt_key in item and item[opt_key] is not None:
+                    if not isinstance(item[opt_key], str):
+                        raise _InvalidParamsError(f"tasks[{idx}].{opt_key} must be a string.")
+                    clean_item[opt_key] = item[opt_key].strip()
+            if "timeout_s" in item and item["timeout_s"] is not None:
+                raw_t = item["timeout_s"]
+                if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+                    raise _InvalidParamsError(f"tasks[{idx}].timeout_s must be a finite number.")
+                t_val = float(raw_t)
+                if not math.isfinite(t_val) or t_val <= 0.0 or t_val > MAX_SWARM_TIMEOUT_S:
+                    raise _InvalidParamsError(
+                        f"tasks[{idx}].timeout_s must be finite and in (0, {MAX_SWARM_TIMEOUT_S}]."
+                    )
+                clean_item["timeout_s"] = t_val
+            clean_tasks.append(clean_item)
         max_concurrency = _optional_int(
             args, "max_concurrency", DEFAULT_SWARM_CONCURRENCY, 1, MAX_SWARM_CONCURRENCY
         )
@@ -364,6 +395,7 @@ class CaelusMcpServer:
             lambda c: c.call(
                 "caelus.run_swarm",
                 {"tasks": clean_tasks, "max_concurrency": max_concurrency},
+                timeout=185.0,
             )
         )
         return _tool_text_result(res, is_error=not ok)
@@ -382,8 +414,8 @@ class CaelusMcpServer:
         except _InvalidParamsError as exc:
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, str(exc))
         except Exception as exc:
-            logger.exception("Unhandled error in MCP tool '%s'", name)
-            return _jsonrpc_error(req_id, ERR_INTERNAL, f"Internal error: {exc}")
+            logger.exception("Unhandled error in MCP tool '%s': %s", name, exc)
+            return _jsonrpc_error(req_id, ERR_INTERNAL, "Internal tool error.")
         return _jsonrpc_result(req_id, result)
 
     def handle_message(self, message: Any) -> Optional[Dict[str, Any]]:
@@ -426,8 +458,8 @@ class CaelusMcpServer:
                 return self._handle_tools_call(req_id, params)
             return _jsonrpc_error(req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
         except Exception as exc:
-            logger.exception("Unhandled error handling MCP method '%s'", method)
-            return _jsonrpc_error(req_id, ERR_INTERNAL, f"Internal error: {exc}")
+            logger.exception("Unhandled error handling MCP method '%s': %s", method, exc)
+            return _jsonrpc_error(req_id, ERR_INTERNAL, "Internal server error.")
 
     def _emit(self, response: Dict[str, Any]) -> None:
         self._out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")

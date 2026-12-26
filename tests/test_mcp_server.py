@@ -48,6 +48,7 @@ class _FakeClient:
         session_id: str = "default",
         companion_id: Optional[str] = None,
         role_id: Optional[str] = None,
+        approval_callback: Any = None,
     ) -> Iterator[str]:
         self.calls.append(
             (

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -145,6 +147,12 @@ def detect_clipboard_stack_trace(
     )
 
 
+_MAX_PATTERN_CHARS = 256
+_MAX_TITLE_CHARS = 512
+_MAX_APP_CHARS = 128
+_PLACEHOLDER_RE = re.compile(r"\{(summary|source_app|window_title|kind)\}")
+
+
 def scan_directory_drops(
     directory: Path | str,
     known_files: set[str],
@@ -165,9 +173,9 @@ def scan_directory_drops(
         )
 
     events: List[OSEvent] = []
-    entries = sorted(dir_path.iterdir(), key=lambda p: p.name)[:_MAX_SCAN_ENTRIES]
+    entries = sorted(itertools.islice(dir_path.iterdir(), _MAX_SCAN_ENTRIES), key=lambda p: p.name)
     for entry in entries:
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         suffix = entry.suffix.lower()
         if suffix in _PARTIAL_DOWNLOAD_SUFFIXES:
@@ -192,13 +200,17 @@ def scan_directory_drops(
 
 
 def _matches_pattern(pattern: str, text: str) -> bool:
-    pat = (pattern or "").strip()
+    pat = (pattern or "").strip()[:_MAX_PATTERN_CHARS]
     if not pat:
         return True
     try:
         return re.search(pat, text, re.IGNORECASE) is not None
     except re.error:
         return pat.lower() in text.lower()
+
+
+def _render_prompt_template(template: str, fields: Dict[str, str]) -> str:
+    return _PLACEHOLDER_RE.sub(lambda m: fields[m.group(1)], str(template or ""))
 
 
 class EventTriggerEngine:
@@ -216,6 +228,7 @@ class EventTriggerEngine:
         self._on_trigger = on_trigger
         self._clock = clock or time.monotonic
         self._last_fired: dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def evaluate(self, event: OSEvent) -> List[TriggeredAction]:
         """Evaluates an OS event and returns/dispatches all non-cooldown matching actions."""
@@ -226,47 +239,51 @@ class EventTriggerEngine:
         if self.privacy_filter.is_blocked(event.source_app, event.window_title):
             return []
 
-        clean_summary = self.privacy_filter.redact(event.summary)[:_MAX_SUMMARY_CHARS]
-        clean_title = self.privacy_filter.redact(event.window_title)
+        clean_app = self.privacy_filter.redact(str(event.source_app or "")[:_MAX_APP_CHARS])
+        clean_title = self.privacy_filter.redact(str(event.window_title or "")[:_MAX_TITLE_CHARS])
+        clean_summary = self.privacy_filter.redact(str(event.summary or "")[:_MAX_SUMMARY_CHARS])
         clean_event = OSEvent(
             kind=event.kind,
-            source_app=event.source_app,
+            source_app=clean_app,
             window_title=clean_title,
             summary=clean_summary,
             payload=self.privacy_filter.scrub_metadata(event.payload),
             timestamp_utc=event.timestamp_utc,
         )
         match_haystack = f"{clean_event.source_app} {clean_title} {clean_summary}"
-        now = float(self._clock())
+        fields = {
+            "summary": clean_summary,
+            "source_app": clean_event.source_app,
+            "window_title": clean_title,
+            "kind": clean_event.kind,
+        }
         actions: List[TriggeredAction] = []
+        with self._lock:
+            now = float(self._clock())
+            for rule in self.rules:
+                if not rule.enabled or rule.event_kind != clean_event.kind:
+                    continue
+                if not _matches_pattern(rule.pattern, match_haystack):
+                    continue
+                cooldown = max(0.0, float(rule.cooldown_seconds))
+                last = self._last_fired.get(rule.rule_id)
+                if last is not None and (now - last) < cooldown:
+                    continue
+                prompt = _render_prompt_template(rule.prompt_template, fields)
+                self._last_fired[rule.rule_id] = now
+                action = TriggeredAction(
+                    rule_id=rule.rule_id,
+                    rule_name=rule.name,
+                    companion_id=rule.companion_id,
+                    role_id=rule.role_id,
+                    prompt=prompt,
+                    event=clean_event,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                actions.append(action)
 
-        for rule in self.rules:
-            if not rule.enabled or rule.event_kind != clean_event.kind:
-                continue
-            if not _matches_pattern(rule.pattern, match_haystack):
-                continue
-            cooldown = max(0.0, float(rule.cooldown_seconds))
-            last = self._last_fired.get(rule.rule_id)
-            if last is not None and (now - last) < cooldown:
-                continue
-            self._last_fired[rule.rule_id] = now
-            prompt = rule.prompt_template.format(
-                summary=clean_summary,
-                source_app=clean_event.source_app,
-                window_title=clean_title,
-                kind=clean_event.kind,
-            )
-            action = TriggeredAction(
-                rule_id=rule.rule_id,
-                rule_name=rule.name,
-                companion_id=rule.companion_id,
-                role_id=rule.role_id,
-                prompt=prompt,
-                event=clean_event,
-                timestamp_utc=_utc_now_iso(),
-            )
-            actions.append(action)
-            if self._on_trigger is not None:
+        if self._on_trigger is not None:
+            for action in actions:
                 self._on_trigger(action)
 
         return actions

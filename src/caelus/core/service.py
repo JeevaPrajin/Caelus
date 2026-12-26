@@ -11,10 +11,12 @@ import asyncio
 import contextvars
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
@@ -519,6 +521,7 @@ class CaelusCoreService:
         self._session_roles: Dict[str, str] = {}
         self._session_cancel_tokens: Dict[str, Any] = {}
         self.subagent_supervisor: Optional[Any] = None
+        self._v2_lock = threading.Lock()
         self._voice_status_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._ambient_store: Optional[Any] = None
         self._workflow_miner: Optional[Any] = None
@@ -701,7 +704,7 @@ class CaelusCoreService:
             )
             for s in specs
         ]
-        parent_tok = self._session_cancel_tokens.get(parent_session_id)
+        parent_tok = getattr(self, "_session_cancel_tokens", {}).get(parent_session_id)
         return await self.subagent_supervisor.delegate_batch(
             task_specs,
             parent_session_id=parent_session_id,
@@ -735,13 +738,19 @@ class CaelusCoreService:
             prompt = str(item.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError(f"tasks[{idx}].prompt must be a non-empty string.")
+            raw_timeout = item.get("timeout_s", 45.0)
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(f"tasks[{idx}].timeout_s must be a finite number.")
+            timeout_s = float(raw_timeout)
+            if not math.isfinite(timeout_s) or not (0.1 <= timeout_s <= 120.0):
+                raise ValueError(f"tasks[{idx}].timeout_s must be finite and in [0.1, 120.0].")
             specs.append(
                 SwarmWorkerSpec(
                     task_id=str(item.get("task_id") or f"task-{idx + 1}"),
                     companion_id=str(item.get("companion_id") or "satura"),
                     role_id=str(item.get("role_id") or "companion"),
                     prompt=prompt,
-                    timeout_s=float(item.get("timeout_s", 45.0)),
+                    timeout_s=timeout_s,
                     allowed_tools=item.get("allowed_tools"),
                 )
             )
@@ -760,7 +769,12 @@ class CaelusCoreService:
             max_concurrency=bounded_conc,
             on_event=_forward_event,
         )
-        result = await coord.run(specs, parent_session_id=parent_session_id)
+        parent_tok = getattr(self, "_session_cancel_tokens", {}).get(parent_session_id)
+        result = await coord.run(
+            specs,
+            parent_session_id=parent_session_id,
+            parent_cancel_token=parent_tok,
+        )
         return asdict(result)
 
     def cancel_active_turn(self, session_id: str, reason: str = "Turn cancelled by user") -> bool:
@@ -1704,6 +1718,30 @@ class CaelusCoreService:
             except Exception:
                 pass
         self._warmup_task = None
+        for task_obj in (
+            getattr(self, "_model_warmup_task", None),
+            getattr(self, "_ptt_task", None),
+            *list(getattr(self, "_active_plan_tasks", {}).values()),
+        ):
+            if task_obj is None or task_obj.done():
+                continue
+            try:
+                cur_loop = asyncio.get_running_loop()
+                task_loop = task_obj.get_loop()
+                if task_loop is cur_loop:
+                    task_obj.cancel()
+                    try:
+                        await task_obj
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                elif not task_loop.is_closed():
+                    task_loop.call_soon_threadsafe(task_obj.cancel)
+            except Exception:
+                pass
+        self._model_warmup_task = None
+        self._ptt_task = None
+        if hasattr(self, "_active_plan_tasks"):
+            self._active_plan_tasks.clear()
         await self._cancel_bg_extract_tasks()
         self.reload_session_snapshot(None)
 
@@ -1771,12 +1809,14 @@ class CaelusCoreService:
             except Exception as exc:
                 logger.debug("Tombstone ledger close error: %s", exc)
 
-        if self._ambient_store is not None:
+        with self._v2_lock:
+            amb_store = self._ambient_store
+            self._ambient_store = None
+        if amb_store is not None:
             try:
-                await asyncio.to_thread(self._ambient_store.close)
+                await asyncio.to_thread(amb_store.close)
             except Exception as exc:
                 logger.debug("AmbientTimelineStore close error: %s", exc)
-            self._ambient_store = None
 
         if self.audit_ledger:
             try:
@@ -2767,9 +2807,26 @@ class CaelusCoreService:
         }
 
     def record_turn_timeline(self, timeline: Dict[str, Any]) -> None:
-        """Records a real-path IPC per-turn latency timeline (capped at 20 recent turns)."""
+        """Records a real-path IPC per-turn latency timeline in memory and bounded JSONL."""
+        entry = dict(timeline)
         if hasattr(self, "_recent_turn_timelines"):
-            self._recent_turn_timelines.append(dict(timeline))
+            self._recent_turn_timelines.append(entry)
+        try:
+            logs_dir = Path(self.cfg.data_dir) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = logs_dir / "turn_timeline.jsonl"
+            if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+                rotated = logs_dir / "turn_timeline.jsonl.old"
+                try:
+                    if rotated.exists():
+                        rotated.unlink()
+                    log_path.replace(rotated)
+                except OSError:
+                    pass
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def _rebind_memory_store(self, new_store: SQLiteMemoryStore) -> None:
         """Rebinds all downstream subsystem references after a live backup restore."""
@@ -3195,7 +3252,7 @@ class CaelusCoreService:
             "kg_stats": kg_stats,
         }
 
-    def set_obsidian_sync_mode(self, sync_mode: str) -> Dict[str, Any]:
+    async def set_obsidian_sync_mode(self, sync_mode: str) -> Dict[str, Any]:
         """Switches Obsidian sync_mode between auto_watch, manual_only, and paused."""
         clean = (sync_mode or "").strip().lower()
         if clean not in ("auto_watch", "manual_only", "paused"):
@@ -3205,14 +3262,15 @@ class CaelusCoreService:
             obs_cfg.sync_mode = clean  # type: ignore[assignment]
             self._save_config()
         if self.obsidian_sync is not None:
+            self.obsidian_sync.sync_mode = clean
             if clean == "auto_watch":
                 try:
-                    self.obsidian_sync.start()
+                    self.obsidian_sync.start(loop=asyncio.get_running_loop())
                 except Exception as exc:
                     logger.debug("Obsidian watcher start warning: %s", exc)
             else:
                 try:
-                    self.obsidian_sync.stop()
+                    await self.obsidian_sync.stop()
                 except Exception as exc:
                     logger.debug("Obsidian watcher stop warning: %s", exc)
         return self.get_obsidian_status()
@@ -3307,13 +3365,14 @@ class CaelusCoreService:
     def get_voice_status(self) -> Dict[str, Any]:
         """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio), cached 15s."""
         now = time.monotonic()
-        cached = getattr(self, "_voice_status_cache", None)
-        if cached is not None and (now - cached[0]) < 15.0:
-            res = dict(cached[1])
-            res["active_companion"] = self.active_companion_id
-            res["voice_id"] = self.get_active_voice_id()
-            res["ptt_active"] = bool(getattr(self, "_ptt_active", False))
-            return res
+        with self._v2_lock:
+            cached = getattr(self, "_voice_status_cache", None)
+            if cached is not None and (now - cached[0]) < 15.0:
+                res = dict(cached[1])
+                res["active_companion"] = self.active_companion_id
+                res["voice_id"] = self.get_active_voice_id()
+                res["ptt_active"] = bool(getattr(self, "_ptt_active", False))
+                return res
         try:
             from caelus.speech.tts import TextToSpeech
             tts = TextToSpeech(
@@ -3330,7 +3389,8 @@ class CaelusCoreService:
             "ptt_active": bool(getattr(self, "_ptt_active", False)),
             "tts": diag,
         }
-        self._voice_status_cache = (now, dict(res))
+        with self._v2_lock:
+            self._voice_status_cache = (now, dict(res))
         return res
 
     async def voice_doctor(self, record_seconds: float = 3.0) -> Dict[str, Any]:
@@ -3395,7 +3455,8 @@ class CaelusCoreService:
                     merged[str(k).lower()] = str(v).strip()
             sp.companion_voices = merged
         self._save_config()
-        self._voice_status_cache = None
+        with self._v2_lock:
+            self._voice_status_cache = None
 
         vp = getattr(self, "_voice_pipeline", None)
         if vp is not None:
@@ -4075,18 +4136,19 @@ class CaelusCoreService:
         return self.get_telegram_settings()
 
     def _ensure_ambient_store(self) -> Any:
-        """Lazily opens AmbientTimelineStore at data_dir/ambient_timeline.db."""
-        if self._ambient_store is None:
-            from caelus.memory.ambient_timeline import AmbientPrivacyFilter, AmbientTimelineStore
+        """Lazily opens AmbientTimelineStore at data_dir/ambient_timeline.db (thread-safe)."""
+        with self._v2_lock:
+            if self._ambient_store is None:
+                from caelus.memory.ambient_timeline import AmbientPrivacyFilter, AmbientTimelineStore
 
-            dc = getattr(self.cfg, "desktop_control", None)
-            excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
-            pf = AmbientPrivacyFilter(excluded_apps=excluded)
-            self._ambient_store = AmbientTimelineStore(
-                db_path=Path(self.cfg.data_dir) / "ambient_timeline.db",
-                privacy_filter=pf,
-            )
-        return self._ambient_store
+                dc = getattr(self.cfg, "desktop_control", None)
+                excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
+                pf = AmbientPrivacyFilter(excluded_apps=excluded)
+                self._ambient_store = AmbientTimelineStore(
+                    db_path=Path(self.cfg.data_dir) / "ambient_timeline.db",
+                    privacy_filter=pf,
+                )
+            return self._ambient_store
 
     def query_ambient(
         self,
@@ -4099,13 +4161,17 @@ class CaelusCoreService:
         from dataclasses import asdict
 
         capped_limit = max(1, min(int(limit), 100))
-        store = self._ensure_ambient_store()
-        events = store.search(
-            query=query,
-            limit=capped_limit,
-            app_filter=app_filter,
-            since_hours=since_hours,
-        )
+        with self._v2_lock:
+            store = self._ambient_store
+        if store is None:
+            store = self._ensure_ambient_store()
+        with self._v2_lock:
+            events = store.search(
+                query=query,
+                limit=capped_limit,
+                app_filter=app_filter,
+                since_hours=since_hours,
+            )
         return {"events": [asdict(ev) for ev in events], "count": len(events)}
 
     def discover_workflows(
@@ -4116,12 +4182,15 @@ class CaelusCoreService:
         """Mines recurring multi-step workflows from recent ambient timeline events."""
         from dataclasses import asdict
 
-        if self._workflow_miner is None:
-            from caelus.memory.workflow_miner import WorkflowMiner
+        store = self._ensure_ambient_store()
+        with self._v2_lock:
+            if self._workflow_miner is None:
+                from caelus.memory.workflow_miner import WorkflowMiner
 
-            self._workflow_miner = WorkflowMiner()
-        events = self._ensure_ambient_store().recent(limit=500, since_hours=since_hours)
-        suggestions = self._workflow_miner.discover(
+                self._workflow_miner = WorkflowMiner()
+            miner = self._workflow_miner
+            events = store.recent(limit=500, since_hours=since_hours)
+        suggestions = miner.discover(
             events,
             min_occurrences=max(1, int(min_occurrences)),
         )
@@ -4129,22 +4198,26 @@ class CaelusCoreService:
 
     def list_tts_providers(self) -> Dict[str, Any]:
         """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
-        if self._tts_registry is None:
-            from caelus.speech.tts_providers import (
-                BuiltinTTSProvider,
-                CosyVoiceTTSProvider,
-                PiperTTSProvider,
-                TTSProviderRegistry,
-            )
+        with self._v2_lock:
+            if self._tts_registry is None:
+                from caelus.speech.tts_providers import (
+                    BuiltinTTSProvider,
+                    CosyVoiceTTSProvider,
+                    PiperTTSProvider,
+                    TTSProviderRegistry,
+                )
 
-            self._tts_registry = TTSProviderRegistry(
-                providers=[
-                    BuiltinTTSProvider(),
-                    PiperTTSProvider(),
-                    CosyVoiceTTSProvider(),
-                ]
-            )
-        return {"providers": self._tts_registry.list_providers()}
+                sp = getattr(self.cfg, "speech", None)
+                piper_model = str(getattr(sp, "tts_model_path", None) or "")
+                self._tts_registry = TTSProviderRegistry(
+                    providers=[
+                        BuiltinTTSProvider(),
+                        PiperTTSProvider(model_path=piper_model),
+                        CosyVoiceTTSProvider(),
+                    ]
+                )
+            registry = self._tts_registry
+        return {"providers": registry.list_providers()}
 
     def evaluate_os_event(
         self,
@@ -4158,8 +4231,28 @@ class CaelusCoreService:
         from dataclasses import asdict
         from caelus.automation.event_triggers import EventTriggerEngine, OSEvent
 
-        if self._event_trigger_engine is None:
-            self._event_trigger_engine = EventTriggerEngine()
+        with self._v2_lock:
+            if self._event_trigger_engine is None:
+                from caelus.memory.ambient_timeline import AmbientPrivacyFilter
+
+                dc = getattr(self.cfg, "desktop_control", None)
+                excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
+                pf = AmbientPrivacyFilter(excluded_apps=excluded)
+
+                def _on_trigger(action: Any) -> None:
+                    logger.info(
+                        "OS trigger fired: rule=%s companion=%s role=%s",
+                        getattr(action, "rule_id", ""),
+                        getattr(action, "companion_id", ""),
+                        getattr(action, "role_id", ""),
+                    )
+                    self._emit_event("os_trigger", asdict(action))
+
+                self._event_trigger_engine = EventTriggerEngine(
+                    privacy_filter=pf,
+                    on_trigger=_on_trigger,
+                )
+            engine = self._event_trigger_engine
         event = OSEvent(
             kind=str(kind or ""),
             source_app=str(source_app or ""),
@@ -4167,5 +4260,5 @@ class CaelusCoreService:
             summary=str(summary or ""),
             payload=dict(payload) if isinstance(payload, dict) else {},
         )
-        actions = self._event_trigger_engine.evaluate(event)
+        actions = engine.evaluate(event)
         return {"actions": [asdict(a) for a in actions], "count": len(actions)}

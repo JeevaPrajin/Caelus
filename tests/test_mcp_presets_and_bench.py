@@ -15,7 +15,7 @@ from caelus.tools.mcp_presets import (
 )
 
 
-def test_mcp_presets_catalog_and_builders() -> None:
+def test_mcp_presets_catalog_and_builders(tmp_path) -> None:
     presets = list_mcp_presets()
     ids = [p.preset_id for p in presets]
     assert ids == ["playwright", "filesystem", "github"]
@@ -26,14 +26,14 @@ def test_mcp_presets_catalog_and_builders() -> None:
     pw = build_mcp_server_entry("playwright")
     assert pw["name"] == "playwright"
     assert pw["command"] == "npx"
-    assert pw["args"] == ["-y", "@playwright/mcp@latest"]
+    assert pw["args"] == ["-y", "@playwright/mcp@0.0.28"]
     assert pw["missing_env"] == []
 
     with pytest.raises(ValueError):
         build_mcp_server_entry("filesystem")
 
-    fs_entry = build_mcp_server_entry("filesystem", workspace_root="D:/PROJECTS/DEMO")
-    assert fs_entry["args"] == ["-y", "@modelcontextprotocol/server-filesystem", "D:/PROJECTS/DEMO"]
+    fs_entry = build_mcp_server_entry("filesystem", workspace_root=tmp_path)
+    assert fs_entry["args"] == ["-y", "@modelcontextprotocol/server-filesystem@2025.3.28", str(tmp_path.resolve())]
     assert fs_entry["missing_env"] == []
 
     gh_missing = build_mcp_server_entry("github")

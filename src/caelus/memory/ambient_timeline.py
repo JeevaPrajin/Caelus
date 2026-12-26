@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -33,11 +34,19 @@ DEFAULT_BLOCKED_TERMS: tuple[str, ...] = (
     "banking",
 )
 
+_MAX_APP_CHARS = 128
 _MAX_TITLE_CHARS = 512
 _MAX_SUMMARY_CHARS = 2000
 _MAX_SEARCH_LIMIT = 100
 _MAX_RECENT_LIMIT = 500
-_MAX_METADATA_DEPTH = 4
+_MAX_METADATA_DEPTH = 5
+_MAX_META_KEYS = 32
+_MAX_META_LIST = 32
+_MAX_META_STR = 512
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 _REDACTED_TAG_RE = re.compile(r"\[REDACTED_[A-Z0-9_]+\]")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-\.=+/]{8,}")
@@ -133,27 +142,31 @@ class AmbientPrivacyFilter:
         )
         return scrubbed
 
+    def _scrub_value(self, value: Any, _depth: int) -> Any:
+        if _depth >= _MAX_METADATA_DEPTH:
+            return "[TRUNCATED]" if isinstance(value, (dict, list)) else value
+        if isinstance(value, str):
+            return self.redact(value[:_MAX_META_STR])
+        if isinstance(value, dict):
+            return self.scrub_metadata(value, _depth + 1)
+        if isinstance(value, list):
+            return [self._scrub_value(item, _depth + 1) for item in value[:_MAX_META_LIST]]
+        return value
+
     def scrub_metadata(self, metadata: dict[str, Any] | None, _depth: int = 0) -> dict[str, Any]:
         """Recursively redacts metadata values and sensitive keys within bounded depth."""
         if not isinstance(metadata, dict) or _depth >= _MAX_METADATA_DEPTH:
             return {}
         out: dict[str, Any] = {}
-        for k, v in metadata.items():
-            key = str(k)
+        for idx, (k, v) in enumerate(metadata.items()):
+            if idx >= _MAX_META_KEYS:
+                break
+            key = str(k)[:128]
             kl = key.lower()
             if any(sec in kl for sec in _SECRET_META_KEYS):
                 out[key] = "[REDACTED]"
-            elif isinstance(v, str):
-                out[key] = self.redact(v)
-            elif isinstance(v, dict):
-                out[key] = self.scrub_metadata(v, _depth + 1)
-            elif isinstance(v, list):
-                out[key] = [
-                    self.redact(item) if isinstance(item, str) else item
-                    for item in v[:32]
-                ]
             else:
-                out[key] = v
+                out[key] = self._scrub_value(v, _depth)
         return out
 
 
@@ -259,13 +272,14 @@ class AmbientTimelineStore:
         if kind not in VALID_EVENT_KINDS:
             raise ValueError(f"Unsupported event_kind '{event_kind}'. Expected one of {sorted(VALID_EVENT_KINDS)}.")
 
-        app_clean = str(app_name or "").strip()
-        title_raw = str(window_title or "").strip()
-        if self.privacy_filter.is_blocked(app_clean, title_raw):
+        app_raw = str(app_name or "").strip()[:_MAX_APP_CHARS]
+        title_raw = str(window_title or "").strip()[:_MAX_TITLE_CHARS]
+        if self.privacy_filter.is_blocked(app_raw, title_raw):
             return None
 
+        app_clean = self.privacy_filter.redact(app_raw)[:_MAX_APP_CHARS]
         title_clean = self.privacy_filter.redact(title_raw)[:_MAX_TITLE_CHARS]
-        summary_clean = self.privacy_filter.redact(str(summary_text or "").strip())[:_MAX_SUMMARY_CHARS]
+        summary_clean = self.privacy_filter.redact(str(summary_text or "").strip()[:_MAX_SUMMARY_CHARS])[:_MAX_SUMMARY_CHARS]
         meta_clean = self.privacy_filter.scrub_metadata(metadata)
         ts_iso, ts_epoch = _normalize_utc(timestamp_utc)
 
@@ -310,18 +324,21 @@ class AmbientTimelineStore:
         params: list[Any] = []
 
         if app_filter and app_filter.strip():
-            clauses.append("LOWER(app_name) LIKE ?")
-            params.append(f"%{app_filter.strip().lower()}%")
+            clauses.append(r"LOWER(app_name) LIKE ? ESCAPE '\'")
+            params.append(f"%{_escape_like(app_filter.strip().lower())}%")
 
         if since_hours is not None:
-            cutoff = time.time() - max(0.0, float(since_hours)) * 3600.0
+            sh = float(since_hours)
+            if not math.isfinite(sh) or sh < 0.0:
+                raise ValueError("since_hours must be a finite non-negative number.")
+            cutoff = time.time() - sh * 3600.0
             clauses.append("timestamp_epoch >= ?")
             params.append(cutoff)
 
         tokens = [tok for tok in str(query or "").strip().lower().split() if tok]
         for tok in tokens[:12]:
-            clauses.append("LOWER(app_name || ' ' || window_title || ' ' || summary_text) LIKE ?")
-            params.append(f"%{tok}%")
+            clauses.append(r"LOWER(app_name || ' ' || window_title || ' ' || summary_text) LIKE ? ESCAPE '\'")
+            params.append(f"%{_escape_like(tok)}%")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
@@ -345,7 +362,10 @@ class AmbientTimelineStore:
         params: list[Any] = []
         where_sql = ""
         if since_hours is not None:
-            cutoff = time.time() - max(0.0, float(since_hours)) * 3600.0
+            sh = float(since_hours)
+            if not math.isfinite(sh) or sh < 0.0:
+                raise ValueError("since_hours must be a finite non-negative number.")
+            cutoff = time.time() - sh * 3600.0
             where_sql = "WHERE timestamp_epoch >= ?"
             params.append(cutoff)
         sql = (

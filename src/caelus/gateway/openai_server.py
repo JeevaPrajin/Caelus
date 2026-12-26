@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
+import socket
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +32,30 @@ MODEL_TO_COMPANION: Dict[str, str] = {
 }
 
 _MODEL_IDS: Tuple[str, ...] = tuple(MODEL_TO_COMPANION.keys())
+
+
+def _is_loopback_host(host: str) -> bool:
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if raw == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_host_without_port(host_header: str) -> str:
+    raw = str(host_header or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0]
+    return raw
 
 
 def _extract_message_text(content: Any) -> str:
@@ -78,11 +104,14 @@ def _close_quietly(client: Any) -> None:
 def _make_handler_class(
     client_factory: Callable[[], Any],
     api_key: Optional[str],
+    *,
+    bound_loopback: bool = True,
 ) -> type[BaseHTTPRequestHandler]:
     expected_key = api_key if (api_key and api_key.strip()) else None
 
     class _CaelusOpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             logger.debug("caelus serve: " + format, *args)
@@ -110,7 +139,23 @@ def _make_handler_class(
             if not auth.startswith(prefix):
                 return False
             token = auth[len(prefix) :].strip()
-            return hmac.compare_digest(token, expected_key)
+            return hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8"))
+
+        def _validate_request_origin_and_host(self) -> Optional[Tuple[int, str, str]]:
+            if not bound_loopback:
+                return None
+            host_hdr = self.headers.get("Host")
+            if host_hdr:
+                host_only = _extract_host_without_port(host_hdr)
+                if not _is_loopback_host(host_only):
+                    return (403, "Forbidden Host header.", "forbidden_error")
+            origin_hdr = self.headers.get("Origin")
+            if origin_hdr:
+                parsed = urlparse(origin_hdr)
+                origin_host = parsed.hostname or ""
+                if not _is_loopback_host(origin_host):
+                    return (403, "Cross-origin requests from non-loopback origins are forbidden.", "forbidden_error")
+            return None
 
         def _check_daemon_online(self) -> bool:
             client = client_factory()
@@ -140,23 +185,32 @@ def _make_handler_class(
                 remaining -= len(chunk)
 
         def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str, str]]]:
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None:
+            if self.headers.get("Transfer-Encoding") is not None:
+                return None, (400, "Transfer-Encoding is not supported.", "invalid_request_error")
+            ct_raw = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct_raw != "application/json":
+                self._drain_request_body()
+                return None, (415, "Content-Type must be application/json.", "invalid_request_error")
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) == 0:
                 return None, (400, "Missing Content-Length header.", "invalid_request_error")
-            try:
-                length = int(raw_len)
-            except ValueError:
+            if len(cl_values) > 1:
+                return None, (400, "Multiple Content-Length headers are not allowed.", "invalid_request_error")
+            raw_len = cl_values[0].strip()
+            if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
                 return None, (400, "Invalid Content-Length header.", "invalid_request_error")
-            if length < 0:
-                return None, (400, "Invalid Content-Length header.", "invalid_request_error")
+            length = int(raw_len)
             if length > MAX_BODY_BYTES:
                 self._drain_request_body()
                 return None, (413, f"Request body exceeds limit ({MAX_BODY_BYTES} bytes).", "invalid_request_error")
-            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                raw = self.rfile.read(length) if length > 0 else b""
+            except (OSError, socket.timeout):
+                return None, (400, "Failed reading request body.", "invalid_request_error")
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                return None, (400, f"Invalid JSON body: {exc}", "invalid_request_error")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None, (400, "Invalid JSON body.", "invalid_request_error")
             if not isinstance(parsed, dict):
                 return None, (400, "Request body must be a JSON object.", "invalid_request_error")
             return parsed, None
@@ -266,6 +320,12 @@ def _make_handler_class(
                 self._send_error_json(404, f"Unknown endpoint: {path}", "not_found_error")
                 return
 
+            origin_err = self._validate_request_origin_and_host()
+            if origin_err is not None:
+                self._drain_request_body()
+                self._send_error_json(*origin_err)
+                return
+
             if not self._is_authorized():
                 self._drain_request_body()
                 self._send_error_json(401, "Missing or invalid Bearer token.", "authentication_error")
@@ -296,16 +356,19 @@ def _make_handler_class(
                         prompt=prompt,
                         session_id=session_id,
                         companion_id=companion_id,
+                        approval_callback=lambda _req: "deny",
                     )
                 )
                 first_chunk = next(stream_iter, None)
             except (PipeConnectionError, CaelusError, ConnectionError, OSError) as exc:
                 _close_quietly(client)
-                self._send_error_json(503, f"CAELUS daemon unavailable: {exc}", "service_unavailable")
+                logger.warning("caelus serve daemon unavailable: %s", exc)
+                self._send_error_json(503, "CAELUS daemon unavailable.", "service_unavailable")
                 return
             except Exception as exc:
                 _close_quietly(client)
-                self._send_error_json(500, f"Internal error: {exc}", "internal_error")
+                logger.exception("caelus serve internal error: %s", exc)
+                self._send_error_json(500, "Internal server error.", "internal_error")
                 return
 
             if stream:
@@ -329,7 +392,8 @@ def _make_handler_class(
                     total_chars += len(txt)
                     chunks_seen += 1
             except (PipeConnectionError, CaelusError, ConnectionError, OSError) as exc:
-                self._send_error_json(503, f"CAELUS daemon unavailable: {exc}", "service_unavailable")
+                logger.warning("caelus serve stream interrupted: %s", exc)
+                self._send_error_json(503, "CAELUS daemon unavailable.", "service_unavailable")
                 return
             finally:
                 _close_quietly(client)
@@ -367,8 +431,13 @@ class CaelusOpenAIServer:
         self.host = host
         self.port = int(port)
         self.api_key = api_key
+        bound_loopback = _is_loopback_host(self.host)
+        if not bound_loopback and not (api_key and api_key.strip()):
+            raise ValueError(
+                f"Refusing to bind non-loopback host '{self.host}' without an api_key."
+            )
         factory = client_factory or NamedPipeClient
-        handler_cls = _make_handler_class(factory, api_key=api_key)
+        handler_cls = _make_handler_class(factory, api_key=api_key, bound_loopback=bound_loopback)
         self._httpd = ThreadingHTTPServer((self.host, self.port), handler_cls)
         self._httpd.daemon_threads = True
         self._httpd.allow_reuse_address = True

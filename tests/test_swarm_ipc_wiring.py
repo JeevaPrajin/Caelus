@@ -153,7 +153,12 @@ class _MockMcpClient:
         self.offline = offline
         self.calls: List[tuple[str, Dict[str, Any]]] = []
 
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         self.calls.append((method, params or {}))
         if self.offline:
             raise PipeConnectionError("daemon offline")
