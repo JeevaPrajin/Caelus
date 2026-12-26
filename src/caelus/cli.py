@@ -1533,6 +1533,100 @@ def handle_proactive_command(argv: list[str]) -> int:
         client.close()
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    import math
+
+    idx = max(0, min(len(sorted_vals) - 1, math.ceil(pct * len(sorted_vals)) - 1))
+    return sorted_vals[idx]
+
+
+def summarize_latency_jsonl(path: Path | str) -> dict:
+    """Computes count, p50, p95, and avg per millisecond latency metric from a JSONL file."""
+    target = Path(path)
+    if not target.is_file():
+        return {"file": str(target), "records": 0, "metrics": {}}
+
+    max_lines = 50_000
+    buckets: dict[str, list[float]] = {}
+    records = 0
+    clock_pairs = (
+        ("ipc_start_ms", "ipc_end_ms", "ipc_ms"),
+        ("dispatch_start_ms", "dispatch_end_ms", "dispatch_ms"),
+        ("start_ms", "first_token_ms_abs", "first_token_ms"),
+        ("start_ms", "end_ms", "total_ms"),
+    )
+
+    with open(target, "r", encoding="utf-8-sig") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            if line_no > max_lines:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            records += 1
+            for src in (rec, rec.get("timings"), rec.get("metrics")):
+                if not isinstance(src, dict):
+                    continue
+                for k, v in src.items():
+                    if isinstance(k, str) and k.endswith("_ms") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        if k not in ("ipc_start_ms", "ipc_end_ms", "dispatch_start_ms", "dispatch_end_ms", "start_ms", "end_ms", "first_token_ms_abs"):
+                            buckets.setdefault(k, []).append(float(v))
+            for start_k, end_k, out_k in clock_pairs:
+                s_val, e_val = rec.get(start_k), rec.get(end_k)
+                if isinstance(s_val, (int, float)) and isinstance(e_val, (int, float)) and not isinstance(s_val, bool) and not isinstance(e_val, bool):
+                    buckets.setdefault(out_k, []).append(max(0.0, float(e_val) - float(s_val)))
+
+    metrics: dict[str, dict[str, float | int]] = {}
+    for name in sorted(buckets):
+        vals = sorted(buckets[name])
+        if not vals:
+            continue
+        metrics[name] = {
+            "count": len(vals),
+            "p50": round(_percentile(vals, 0.50), 2),
+            "p95": round(_percentile(vals, 0.95), 2),
+            "avg": round(sum(vals) / len(vals), 2),
+        }
+    return {"file": str(target), "records": records, "metrics": metrics}
+
+
+def handle_bench_command(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="caelus bench",
+        description="Summarize 6-clock turn latency JSONL traces",
+    )
+    parser.add_argument(
+        "--file",
+        default=None,
+        help="Path to JSONL latency file (default: ~/.caelus/logs/turn_timeline.jsonl)",
+    )
+    parser.add_argument("--json", action="store_true", help="Print JSON summary")
+    args = parser.parse_args(argv)
+    target = Path(args.file) if args.file else (Path.home() / ".caelus" / "logs" / "turn_timeline.jsonl")
+    summary = summarize_latency_jsonl(target)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    if not summary["metrics"]:
+        print(f"No latency records found at {target}.")
+        return 0
+    print(f"Latency summary for {target} ({summary['records']} records):")
+    print(f"{'Metric':<20} {'Count':>6} {'P50 (ms)':>10} {'P95 (ms)':>10} {'Avg (ms)':>10}")
+    for name, stats in summary["metrics"].items():
+        print(f"{name:<20} {stats['count']:>6} {stats['p50']:>10.2f} {stats['p95']:>10.2f} {stats['avg']:>10.2f}")
+    return 0
+
+
 def handle_serve_command(argv: list[str]) -> int:
     import argparse
     import os
@@ -1569,6 +1663,8 @@ def handle_mcp_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="caelus mcp", description="Manage sandboxed MCP servers and tools")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("serve", help="Run zero-dependency stdio MCP server")
+    p_presets = sub.add_parser("presets", help="List built-in 1-click MCP server presets")
+    p_presets.add_argument("--json", action="store_true", help="Print presets as JSON")
     sub.add_parser("servers", help="List connected MCP servers")
     sub.add_parser("tools", help="List discovered MCP tools")
     p_disc = sub.add_parser("disconnect", help="Disconnect a connected MCP server")
@@ -1579,6 +1675,18 @@ def handle_mcp_command(argv: list[str]) -> int:
         from caelus.tools.mcp_server import CaelusMcpServer
 
         return CaelusMcpServer().serve_stdio()
+
+    if args.action == "presets":
+        from caelus.tools.mcp_presets import list_mcp_presets
+
+        presets = list_mcp_presets()
+        if args.json:
+            print(json.dumps([p.to_dict() for p in presets], indent=2))
+        else:
+            for p in presets:
+                env_note = f" (env: {', '.join(p.required_env)})" if p.required_env else ""
+                print(f"- {p.preset_id} [{p.category}]: {p.title} — {p.description}{env_note}")
+        return 0
 
     client = NamedPipeClient(timeout=10.0)
     try:
@@ -1789,6 +1897,12 @@ def main():
 
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         code = handle_serve_command(sys.argv[2:])
+        if code != 0:
+            sys.exit(code)
+        return
+
+    if len(sys.argv) > 1 and sys.argv[1] == "bench":
+        code = handle_bench_command(sys.argv[2:])
         if code != 0:
             sys.exit(code)
         return
