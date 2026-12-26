@@ -1539,11 +1539,17 @@ def handle_mcp_command(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(prog="caelus mcp", description="Manage sandboxed MCP servers and tools")
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("serve", help="Run zero-dependency stdio MCP server")
     sub.add_parser("servers", help="List connected MCP servers")
     sub.add_parser("tools", help="List discovered MCP tools")
     p_disc = sub.add_parser("disconnect", help="Disconnect a connected MCP server")
     p_disc.add_argument("name")
     args = parser.parse_args(argv)
+
+    if args.action == "serve":
+        from caelus.tools.mcp_server import CaelusMcpServer
+
+        return CaelusMcpServer().serve_stdio()
 
     client = NamedPipeClient(timeout=10.0)
     try:

@@ -122,31 +122,7 @@ def _extract_explicit_remember_statement(text: str) -> Optional[str]:
     return body or None
 
 
-_INSTANT_HOTKEY_COMMANDS: Dict[str, Tuple[List[str], str]] = {
-    "next tab": (["ctrl", "tab"], "Switched to next tab"),
-    "previous tab": (["ctrl", "shift", "tab"], "Switched to previous tab"),
-    "prev tab": (["ctrl", "shift", "tab"], "Switched to previous tab"),
-    "new tab": (["ctrl", "t"], "Opened a new tab"),
-    "reopen tab": (["ctrl", "shift", "t"], "Reopened closed tab"),
-    "reopen closed tab": (["ctrl", "shift", "t"], "Reopened closed tab"),
-    "go back": (["alt", "left"], "Navigated back"),
-    "navigate back": (["alt", "left"], "Navigated back"),
-    "go forward": (["alt", "right"], "Navigated forward"),
-    "navigate forward": (["alt", "right"], "Navigated forward"),
-    "refresh page": (["f5"], "Refreshed page"),
-    "reload page": (["f5"], "Refreshed page"),
-    "undo": (["ctrl", "z"], "Undid last action"),
-    "redo": (["ctrl", "y"], "Redid last action"),
-    "save file": (["ctrl", "s"], "Saved active file"),
-    "find on page": (["ctrl", "f"], "Opened find bar"),
-    "scroll to top": (["ctrl", "home"], "Scrolled to top"),
-    "scroll top": (["ctrl", "home"], "Scrolled to top"),
-    "scroll to bottom": (["ctrl", "end"], "Scrolled to bottom"),
-    "scroll bottom": (["ctrl", "end"], "Scrolled to bottom"),
-}
-_INSTANT_SCROLL_RE = re.compile(
-    r"(?:please\s+)?scroll\s+(?:the\s+page\s+)?(up|down|left|right)(?:\s+(\d{1,2})|\s+(?:a\s+bit|a\s+little|slightly|more))?"
-)
+from caelus.agent.instant_commands import InstantCommandMatcher, match_instant_desktop_command
 
 
 def _get_cursor_position_or_center() -> Tuple[int, int]:
@@ -172,28 +148,7 @@ def _get_cursor_position_or_center() -> Tuple[int, int]:
 
 def _match_instant_desktop_command(text: str) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """Matches short, unambiguous imperative desktop commands (never questions)."""
-    raw = (text or "").strip()
-    if not raw or raw.endswith("?"):
-        return None
-    clean = re.sub(r"\s+", " ", raw.lower()).rstrip(".! ")
-    clean = re.sub(r"^please\s+", "", clean)
-    if not clean:
-        return None
-    hk = _INSTANT_HOTKEY_COMMANDS.get(clean)
-    if hk is not None:
-        keys, label = hk
-        return ("uia_hotkey", {"keys": list(keys)}, label)
-    m_scroll = _INSTANT_SCROLL_RE.fullmatch(clean)
-    if m_scroll:
-        direction = m_scroll.group(1)
-        clicks = max(1, min(10, int(m_scroll.group(2)))) if m_scroll.group(2) else 3
-        cx, cy = _get_cursor_position_or_center()
-        return (
-            "uia_scroll",
-            {"x": cx, "y": cy, "direction": direction, "clicks": clicks},
-            f"Scrolled {direction}",
-        )
-    return None
+    return match_instant_desktop_command(text, cursor_fn=_get_cursor_position_or_center)
 
 
 def _build_user_message_content(text_content: str, image_data_url: Optional[str]) -> Any:
@@ -461,6 +416,7 @@ class CaelusCoreService:
         self._started_at: Optional[str] = None
         from collections import deque
         self._recent_turn_timelines: deque = deque(maxlen=20)
+        self._instant_matcher = InstantCommandMatcher()
 
         # Subsystems
         try:
@@ -747,6 +703,60 @@ class CaelusCoreService:
             parent_role_id=active_parent_role,
             parent_cancel_token=parent_tok,
         )
+
+    async def run_companion_swarm(
+        self,
+        tasks: List[Dict[str, Any]],
+        max_concurrency: int = 3,
+        parent_session_id: str = "swarm",
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Executes a bounded parallel companion swarm and emits swarm_progress events."""
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError("tasks must be a non-empty list.")
+        if len(tasks) > 6:
+            raise ValueError(f"tasks count {len(tasks)} exceeds maximum allowed (6).")
+        if self.subagent_supervisor is None:
+            raise RuntimeError("SubagentSupervisor is not initialized. Call start() first.")
+
+        from dataclasses import asdict
+        from inspect import isawaitable
+        from caelus.agent.swarm import CompanionSwarmCoordinator, SwarmWorkerSpec
+
+        specs: List[SwarmWorkerSpec] = []
+        for idx, item in enumerate(tasks):
+            if not isinstance(item, dict):
+                raise ValueError(f"tasks[{idx}] must be an object.")
+            prompt = str(item.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError(f"tasks[{idx}].prompt must be a non-empty string.")
+            specs.append(
+                SwarmWorkerSpec(
+                    task_id=str(item.get("task_id") or f"task-{idx + 1}"),
+                    companion_id=str(item.get("companion_id") or "satura"),
+                    role_id=str(item.get("role_id") or "companion"),
+                    prompt=prompt,
+                    timeout_s=float(item.get("timeout_s", 45.0)),
+                    allowed_tools=item.get("allowed_tools"),
+                )
+            )
+
+        async def _forward_event(ev: Any) -> None:
+            payload = asdict(ev)
+            self._emit_event("swarm_progress", payload)
+            if on_event is not None:
+                res = on_event(payload)
+                if isawaitable(res):
+                    await res
+
+        bounded_conc = max(1, min(int(max_concurrency), 4))
+        coord = CompanionSwarmCoordinator(
+            supervisor=self.subagent_supervisor,
+            max_concurrency=bounded_conc,
+            on_event=_forward_event,
+        )
+        result = await coord.run(specs, parent_session_id=parent_session_id)
+        return asdict(result)
 
     def cancel_active_turn(self, session_id: str, reason: str = "Turn cancelled by user") -> bool:
         """Cancels an active turn's CancellationToken and cascades immediately to child subagents."""
@@ -2342,7 +2352,7 @@ class CaelusCoreService:
                 getattr(getattr(self.cfg, "desktop_control", None), "instant_commands_enabled", True)
             )
             instant_cmd = (
-                _match_instant_desktop_command(query)
+                self._instant_matcher.match(query, cursor_fn=_get_cursor_position_or_center)
                 if (
                     not image_data_url
                     and not self.quarantine_mode
@@ -2363,6 +2373,7 @@ class CaelusCoreService:
                         turn_id="instant",
                         role_id=role_policy.id.value,
                     )
+                    self._instant_matcher.record_last(instant_cmd)
                     tool_count = 1
                     reply_text = f"{friendly_label}."
                     if isinstance(inst_res, str):

@@ -946,6 +946,47 @@ class NamedPipeServer:
 
             threading.Thread(target=_run_delegate, daemon=True).start()
 
+        elif method == "caelus.run_swarm":
+            raw_tasks = params.get("tasks") if isinstance(params, dict) else None
+            if (
+                not isinstance(raw_tasks, list)
+                or not raw_tasks
+                or len(raw_tasks) > 6
+                or not all(isinstance(t, dict) for t in raw_tasks)
+            ):
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'tasks' must be a non-empty list of objects (max 6).",
+                    },
+                }
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+                return
+            max_conc = max(1, min(_safe_int(params.get("max_concurrency"), 3), 4))
+            psid = str(params.get("parent_session_id") or "swarm")
+
+            def _run_swarm():
+                try:
+                    loop = self._ensure_loop()
+                    res = asyncio.run_coroutine_threadsafe(
+                        self.core_service.run_companion_swarm(
+                            tasks=raw_tasks,
+                            max_concurrency=max_conc,
+                            parent_session_id=psid,
+                        ),
+                        loop,
+                    ).result(timeout=180.0)
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except ValueError as exc:
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
+                except Exception as exc:
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
+
+            threading.Thread(target=_run_swarm, daemon=True).start()
+
         elif method == "caelus.list_models":
             def _run_list_models():
                 try:
