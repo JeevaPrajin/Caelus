@@ -115,3 +115,120 @@ export function formatSpeakTestStatus(
   }
   return `Test voice played via ${provider} (${ms} ms).`;
 }
+
+export interface VoicePackInfo {
+  id: string;
+  name: string;
+  provider: string;
+  size_mb: number;
+  downloadable: boolean;
+  recommended: boolean;
+  description: string;
+  installed: boolean;
+  active: boolean;
+  paths?: Record<string, string>;
+  package_installed?: boolean;
+}
+
+export interface VoicePackProgressPayload {
+  pack_id?: string;
+  status?: string;
+  file?: string;
+  completed_bytes?: number;
+  total_bytes?: number | null;
+  percent?: number | null;
+}
+
+export const FALLBACK_VOICE_PACKS: VoicePackInfo[] = [
+  {
+    id: "builtin_sapi5",
+    name: "Windows Built-in Voice (SAPI5)",
+    provider: "builtin",
+    size_mb: 0,
+    downloadable: false,
+    recommended: false,
+    description: "Instant offline fallback using built-in Windows voices (no download required).",
+    installed: true,
+    active: true,
+  },
+  {
+    id: "kokoro_neural",
+    name: "Kokoro Neural Voice Pack (54 voices)",
+    provider: "builtin",
+    size_mb: 136,
+    downloadable: true,
+    recommended: true,
+    description: "Natural multi-language neural voices (quantized int8 ONNX + 54 voice styles).",
+    installed: false,
+    active: false,
+    package_installed: true,
+  },
+  {
+    id: "piper_en_us",
+    name: "Piper Fast Local Voice (en_US Lessac)",
+    provider: "piper",
+    size_mb: 86,
+    downloadable: true,
+    recommended: false,
+    description: "Ultra-fast CPU neural voice (standalone Windows Piper CLI + en_US Lessac Medium model).",
+    installed: false,
+    active: false,
+  },
+  {
+    id: "cosyvoice_external",
+    name: "CosyVoice (External Local Server)",
+    provider: "cosyvoice",
+    size_mb: 0,
+    downloadable: false,
+    recommended: false,
+    description: "Connects to a self-hosted loopback CosyVoice HTTP server (127.0.0.1:50000).",
+    installed: false,
+    active: false,
+  },
+];
+
+export function formatVoicePackProgress(
+  prog: VoicePackProgressPayload | null | undefined,
+): string {
+  if (!prog || !prog.status) return "";
+  const st = String(prog.status).toLowerCase();
+  const file = (prog.file || "").trim();
+  if (st === "extracting") {
+    return file ? `Extracting ${file}...` : "Extracting voice pack...";
+  }
+  if (st === "installed") {
+    return "Installed and ready.";
+  }
+  if (st === "error") {
+    return file ? `Download failed (${file}).` : "Download failed.";
+  }
+  if (typeof prog.percent === "number" && Number.isFinite(prog.percent)) {
+    const pct = Math.max(0, Math.min(100, Math.round(prog.percent)));
+    return file ? `Downloading ${file} (${pct}%)...` : `Downloading (${pct}%)...`;
+  }
+  if (typeof prog.completed_bytes === "number" && prog.completed_bytes > 0) {
+    const mb = (prog.completed_bytes / (1024 * 1024)).toFixed(1);
+    return file ? `Downloading ${file} (${mb} MB)...` : `Downloading (${mb} MB)...`;
+  }
+  return file ? `Downloading ${file}...` : "Starting download...";
+}
+
+export function summarizeSelectedVoice(
+  packs: VoicePackInfo[],
+  activeProvider?: string,
+): string {
+  const normProv = normalizeTtsProvider(activeProvider);
+  const piperPack = packs.find((p) => p.id === "piper_en_us");
+  const kokoroPack = packs.find((p) => p.id === "kokoro_neural");
+  const cosyPack = packs.find((p) => p.id === "cosyvoice_external");
+  if (normProv === "piper" && piperPack?.installed) {
+    return "Piper Fast Local Voice (Installed)";
+  }
+  if (normProv === "cosyvoice" && cosyPack?.installed) {
+    return "CosyVoice Local Server (Connected)";
+  }
+  if (kokoroPack?.installed) {
+    return "Kokoro Neural Voice Pack (Installed)";
+  }
+  return "Windows Built-in (SAPI5 — 0 MB)";
+}

@@ -26,10 +26,13 @@ function loadTtsProviderUi() {
 }
 
 const {
+  FALLBACK_VOICE_PACKS,
   normalizeTtsProvider,
   formatProviderOptionLabel,
   validateCosyVoiceConfig,
   formatSpeakTestStatus,
+  formatVoicePackProgress,
+  summarizeSelectedVoice,
 } = loadTtsProviderUi();
 
 test("normalizeTtsProvider handles valid, mixed-case, and unknown values", () => {
@@ -128,4 +131,78 @@ test("formatSpeakTestStatus formats direct playback and fallback messages cleanl
     "Test voice fell back to builtin (120 ms).",
   );
   assert.equal(formatSpeakTestStatus(null), "Test voice played via builtin (0 ms).");
+});
+
+test("FALLBACK_VOICE_PACKS exposes expected catalog metadata", () => {
+  const ids = FALLBACK_VOICE_PACKS.map((p) => p.id);
+  assert.deepEqual(ids, [
+    "builtin_sapi5",
+    "kokoro_neural",
+    "piper_en_us",
+    "cosyvoice_external",
+  ]);
+  const kokoro = FALLBACK_VOICE_PACKS.find((p) => p.id === "kokoro_neural");
+  assert.equal(kokoro.recommended, true);
+  assert.equal(kokoro.downloadable, true);
+  const builtin = FALLBACK_VOICE_PACKS.find((p) => p.id === "builtin_sapi5");
+  assert.equal(builtin.size_mb, 0);
+  assert.equal(builtin.downloadable, false);
+});
+
+test("formatVoicePackProgress formats downloading, extracting, installed, and error states", () => {
+  assert.equal(formatVoicePackProgress(null), "");
+  assert.equal(
+    formatVoicePackProgress({
+      status: "downloading",
+      file: "kokoro-v1.0.int8.onnx",
+      percent: 42.6,
+    }),
+    "Downloading kokoro-v1.0.int8.onnx (43%)...",
+  );
+  assert.equal(
+    formatVoicePackProgress({
+      status: "downloading",
+      file: "voices-v1.0.bin",
+      completed_bytes: 5 * 1024 * 1024,
+      percent: null,
+    }),
+    "Downloading voices-v1.0.bin (5.0 MB)...",
+  );
+  assert.equal(
+    formatVoicePackProgress({ status: "extracting", file: "piper_windows_amd64.zip" }),
+    "Extracting piper_windows_amd64.zip...",
+  );
+  assert.equal(
+    formatVoicePackProgress({ status: "installed" }),
+    "Installed and ready.",
+  );
+  assert.equal(
+    formatVoicePackProgress({ status: "error", file: "piper.zip" }),
+    "Download failed (piper.zip).",
+  );
+});
+
+test("summarizeSelectedVoice summarizes active and installed voice pack state", () => {
+  assert.equal(
+    summarizeSelectedVoice(FALLBACK_VOICE_PACKS, "builtin"),
+    "Windows Built-in (SAPI5 — 0 MB)",
+  );
+  const withKokoro = FALLBACK_VOICE_PACKS.map((p) =>
+    p.id === "kokoro_neural" ? { ...p, installed: true } : p,
+  );
+  assert.equal(
+    summarizeSelectedVoice(withKokoro, "builtin"),
+    "Kokoro Neural Voice Pack (Installed)",
+  );
+  const withPiper = FALLBACK_VOICE_PACKS.map((p) =>
+    p.id === "piper_en_us" ? { ...p, installed: true } : p,
+  );
+  assert.equal(
+    summarizeSelectedVoice(withPiper, "piper"),
+    "Piper Fast Local Voice (Installed)",
+  );
+  assert.equal(
+    summarizeSelectedVoice(FALLBACK_VOICE_PACKS, "piper"),
+    "Windows Built-in (SAPI5 — 0 MB)",
+  );
 });
