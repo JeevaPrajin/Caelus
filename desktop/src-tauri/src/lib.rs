@@ -2385,6 +2385,35 @@ async fn list_tts_providers(state: State<'_, AppState>) -> Result<serde_json::Va
     call_daemon_rpc(&state, "caelus.list_tts_providers", serde_json::json!({}), 10).await
 }
 
+fn build_install_voice_pack_params(
+    pack_id: &str,
+    activate: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let clean = pack_id.trim();
+    if clean.is_empty() {
+        return Err("Voice pack ID cannot be empty".to_string());
+    }
+    Ok(serde_json::json!({
+        "pack_id": clean,
+        "activate": activate.unwrap_or(true),
+    }))
+}
+
+#[tauri::command]
+async fn list_voice_packs(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    call_daemon_rpc(&state, "caelus.list_voice_packs", serde_json::json!({}), 10).await
+}
+
+#[tauri::command]
+async fn install_voice_pack(
+    state: State<'_, AppState>,
+    pack_id: String,
+    activate: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let params = build_install_voice_pack_params(&pack_id, activate)?;
+    call_daemon_rpc(&state, "caelus.install_voice_pack", params, 610).await
+}
+
 #[tauri::command]
 async fn evaluate_os_event(
     state: State<'_, AppState>,
@@ -2674,6 +2703,9 @@ pub fn run() {
                                         "model_pull_progress" => {
                                             let _ = app_handle_push.emit("caelus://model-pull-progress", data.clone());
                                         }
+                                        "voice_pack_progress" => {
+                                            let _ = app_handle_push.emit("caelus://voice-pack-progress", data.clone());
+                                        }
                                         "quarantine" => {
                                             let _ = app_handle_push.emit("caelus://quarantine", data.clone());
                                         }
@@ -2890,6 +2922,8 @@ pub fn run() {
             query_ambient,
             discover_workflows,
             list_tts_providers,
+            list_voice_packs,
+            install_voice_pack,
             evaluate_os_event,
             export_diagnostics,
             trigger_ptt,
@@ -2936,5 +2970,28 @@ mod daemon_discovery_tests {
             Some(&(sidecar_exe, Vec::new())),
             "expected bundled caelus-daemon/caelus-daemon.exe to be the first candidate"
         );
+    }
+
+    #[test]
+    fn test_build_install_voice_pack_params_trims_and_defaults_activate() {
+        let default_activate = build_install_voice_pack_params("  kokoro_neural  ", None)
+            .expect("expected trimmed pack_id to succeed");
+        assert_eq!(
+            default_activate,
+            serde_json::json!({ "pack_id": "kokoro_neural", "activate": true })
+        );
+
+        let explicit_false = build_install_voice_pack_params("piper_en_us", Some(false))
+            .expect("expected explicit false activate to succeed");
+        assert_eq!(
+            explicit_false,
+            serde_json::json!({ "pack_id": "piper_en_us", "activate": false })
+        );
+    }
+
+    #[test]
+    fn test_build_install_voice_pack_params_rejects_empty() {
+        assert!(build_install_voice_pack_params("", None).is_err());
+        assert!(build_install_voice_pack_params("   ", Some(true)).is_err());
     }
 }
