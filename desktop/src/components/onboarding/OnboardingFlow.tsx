@@ -13,6 +13,11 @@ import {
   formatVoicePackProgress,
   summarizeSelectedVoice,
 } from "../../utils/ttsProviderUi";
+import {
+  classifyCloudTestResult,
+  formatProviderTabBadge,
+  type CloudTestUiState,
+} from "../../utils/cloudProviderUi";
 
 export type CloudProviderId = "openrouter" | "gemini" | "nvidia" | "freellmapi";
 
@@ -183,7 +188,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     initialState?.freellmapi_base_url || "http://localhost:3001/v1"
   );
   const [allowCloudVision, setAllowCloudVision] = useState(Boolean(initialState?.allow_cloud_vision));
-  const [cloudTestStatus, setCloudTestStatus] = useState<Record<string, { ok?: boolean; msg: string; testing?: boolean }>>({});
+  const [cloudTestStatus, setCloudTestStatus] = useState<Record<string, CloudTestUiState>>({});
 
   // Step 3: Folders, Obsidian, Companion & Voice
   const [workspaceRoot, setWorkspaceRoot] = useState(initialState?.workspace_root || "");
@@ -418,27 +423,24 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             baseUrl: pid === "freellmapi" ? freeLlmBaseUrl : null,
           }
         );
-        const ok = res.status === "online";
+        const uiState = classifyCloudTestResult(res);
+        if (uiState.ok === true && enteredKey) {
+          setApiKeys((prev) => ({ ...prev, [pid]: "" }));
+        }
         setCloudTestStatus((prev) => ({
           ...prev,
-          [pid]: {
-            testing: false,
-            ok,
-            msg: ok
-              ? `Connected (${res.model_count ?? 1} model(s) visible)`
-              : res.message || "Could not reach provider",
-          },
+          [pid]: uiState,
         }));
       } else {
         setCloudTestStatus((prev) => ({
           ...prev,
-          [pid]: { testing: false, ok: true, msg: "Saved (preview mode)" },
+          [pid]: { testing: false, ok: true, kind: "ok", msg: "Saved (preview mode)" },
         }));
       }
     } catch (err) {
       setCloudTestStatus((prev) => ({
         ...prev,
-        [pid]: { testing: false, ok: false, msg: String(err) },
+        [pid]: { testing: false, ok: false, kind: "network_error", msg: String(err) },
       }));
     }
   };
@@ -740,7 +742,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         onClick={() => setSelectedCloud(p.id)}
                         className={`param-pill ${selectedCloud === p.id ? "active" : ""}`}
                       >
-                        {p.name} {configuredMap[p.id] ? "✓" : ""}
+                        {p.name} {formatProviderTabBadge(configuredMap[p.id], cloudTestStatus[p.id])}
                       </button>
                     ))}
                   </div>
@@ -792,7 +794,15 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           </button>
                         </div>
                         {testState?.msg && (
-                          <div className="font-mono" style={{ fontSize: "11px", color: testState.ok ? "#2dd4bf" : "#fb7185" }}>
+                          <div
+                            role="status"
+                            className="font-mono"
+                            style={{
+                              fontSize: "11px",
+                              color: testState.ok === true ? "#2dd4bf" : testState.ok === false ? "#fb7185" : "#94a3b8",
+                              wordBreak: "break-word",
+                            }}
+                          >
                             {testState.msg}
                           </div>
                         )}
