@@ -507,17 +507,23 @@ def _get_keyring():
 
 def set_api_key(service: str, key: str) -> None:
     """Stores a secret securely in Windows Credential Manager via keyring."""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        raise ValueError("API key cannot be empty")
     kr = _get_keyring()
-    kr.set_password(SERVICE_NAME, service, key)
+    kr.set_password(SERVICE_NAME, service, clean_key)
 
 
 def get_api_key(service: str) -> Optional[str]:
     """Retrieves a secret from environment variables or Windows Credential Manager via keyring."""
+    svc = (service or "").strip().lower()
     # 1. Check process environment variables (e.g. OPENROUTER_API_KEY, CAELUS_OPENROUTER_API_KEY)
     env_candidates = [
-        f"{service.upper()}_API_KEY",
-        f"CAELUS_{service.upper()}_API_KEY",
+        f"{svc.upper()}_API_KEY",
+        f"CAELUS_{svc.upper()}_API_KEY",
     ]
+    if svc == "gemini":
+        env_candidates.append("GOOGLE_API_KEY")
     for env_var in env_candidates:
         val = os.environ.get(env_var)
         if val and val.strip():
@@ -526,8 +532,12 @@ def get_api_key(service: str) -> Optional[str]:
     # 2. Check Windows Credential Manager via keyring
     try:
         kr = _get_keyring()
-        return kr.get_password(SERVICE_NAME, service)
-    except Exception:
+        val = kr.get_password(SERVICE_NAME, service)
+        if isinstance(val, str):
+            return val.strip() or None
+        return None
+    except Exception as exc:
+        logger.warning("Failed reading API key for service '%s' from keyring: %s", svc or service, exc)
         return None
 
 
@@ -536,6 +546,6 @@ def delete_api_key(service: str) -> None:
     try:
         kr = _get_keyring()
         kr.delete_password(SERVICE_NAME, service)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed deleting API key for service '%s' from keyring: %s", service, exc)
 

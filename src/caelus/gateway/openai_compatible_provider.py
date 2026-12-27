@@ -6,7 +6,7 @@ import asyncio
 import json
 import random
 from dataclasses import dataclass
-from typing import AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 import httpx
 
 from caelus.config import get_api_key
@@ -19,7 +19,63 @@ from caelus.protocols import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from caelus.security.log_scrubber import scrub_secrets_from_string
 from caelus.types import ChatChunk, ChatMessage, ChatResponse, ToolCall, ToolDefinition
+
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset({"additionalProperties", "default", "$schema"})
+_INVALID_API_KEY_MARKERS = ("api_key_invalid", "api key not valid", "invalid api key")
+
+
+def _extract_api_error_detail(body: str, limit: int = 240) -> str:
+    """Extracts a concise, secret-scrubbed error message from OpenAI or Gemini error bodies."""
+    raw = (body or "").strip()
+    if not raw:
+        return ""
+    detail = raw
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                status = str(err.get("status") or "").strip()
+                if msg and status and status.lower() not in msg.lower():
+                    detail = f"{msg} ({status})"
+                else:
+                    detail = msg or status or json.dumps(err)
+            elif isinstance(err, str) and err.strip():
+                detail = err.strip()
+            elif isinstance(parsed.get("message"), str) and parsed["message"].strip():
+                detail = parsed["message"].strip()
+    except (json.JSONDecodeError, TypeError, ValueError):
+        detail = raw
+    compact = " ".join(detail.split())
+    scrubbed = scrub_secrets_from_string(compact)
+    return scrubbed[:limit] if limit > 0 and len(scrubbed) > limit else scrubbed
+
+
+def _sanitize_gemini_schema(obj: Any) -> Any:
+    """Deep-copies a JSON Schema while stripping keywords rejected by Gemini OpenAI-compat tools."""
+    if isinstance(obj, list):
+        return [_sanitize_gemini_schema(item) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    cleaned: Dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            cleaned[k] = {pk: _sanitize_gemini_schema(pv) for pk, pv in v.items()}
+        else:
+            cleaned[k] = _sanitize_gemini_schema(v)
+    if cleaned.get("type") == "object":
+        if isinstance(cleaned.get("properties"), dict) and not cleaned["properties"]:
+            cleaned.pop("properties", None)
+        if cleaned.get("required") == []:
+            cleaned.pop("required", None)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -179,7 +235,20 @@ class OpenAICompatibleProvider(ModelProvider):
         if max_tokens:
             payload["max_tokens"] = max_tokens
         if tools:
-            payload["tools"] = [t.to_openai_dict() for t in tools]
+            if self.provider_id == "gemini":
+                sanitized_tools = []
+                for t in tools:
+                    td = t.to_openai_dict()
+                    fn = td.get("function")
+                    if isinstance(fn, dict) and "parameters" in fn:
+                        fn = dict(fn)
+                        fn["parameters"] = _sanitize_gemini_schema(fn["parameters"])
+                        td = dict(td)
+                        td["function"] = fn
+                    sanitized_tools.append(td)
+                payload["tools"] = sanitized_tools
+            else:
+                payload["tools"] = [t.to_openai_dict() for t in tools]
         return payload
 
     async def stream_chat(
@@ -211,9 +280,15 @@ class OpenAICompatibleProvider(ModelProvider):
                     if response.status_code != 200:
                         error_text = await response.aread()
                         decoded = error_text.decode("utf-8", errors="replace")
+                        detail = _extract_api_error_detail(decoded)
                         if response.status_code in (401, 403):
+                            msg = (
+                                f"{self.display_name} authentication failed (HTTP {response.status_code}): {detail}"
+                                if detail
+                                else f"{self.display_name} authentication failed (HTTP {response.status_code}). Invalid API key."
+                            )
                             raise ProviderAuthError(
-                                f"{self.display_name} authentication failed (HTTP {response.status_code}). Invalid API key.",
+                                msg,
                                 provider=self.provider_id,
                                 status_code=response.status_code,
                             )
@@ -223,8 +298,13 @@ class OpenAICompatibleProvider(ModelProvider):
                                 attempt, self.base_backoff_sec, getattr(response, "headers", None)
                             )
                         elif response.status_code == 429:
+                            msg = (
+                                f"{self.display_name} rate limit reached (HTTP 429): {detail}"
+                                if detail
+                                else f"{self.display_name} rate limit reached (HTTP 429)."
+                            )
                             raise ProviderRateLimitError(
-                                f"{self.display_name} rate limit reached (HTTP 429).",
+                                msg,
                                 provider=self.provider_id,
                                 status_code=429,
                             )
@@ -250,9 +330,9 @@ class OpenAICompatibleProvider(ModelProvider):
                         tool_call_builders: Dict[int, Dict[str, str]] = {}
                         async for line in response.aiter_lines():
                             line = line.strip()
-                            if not line or not line.startswith("data: "):
+                            if not line or not line.startswith("data:"):
                                 continue
-                            data_str = line[6:]
+                            data_str = line[5:].strip()
                             if data_str == "[DONE]":
                                 yield ChatChunk(finish_reason="stop")
                                 break
@@ -388,9 +468,15 @@ class OpenAICompatibleProvider(ModelProvider):
                 res = await client.post(url, headers=headers, json=payload)
                 if res.status_code == 200:
                     break
+                detail = _extract_api_error_detail(res.text)
                 if res.status_code in (401, 403):
+                    msg = (
+                        f"{self.display_name} authentication failed (HTTP {res.status_code}): {detail}"
+                        if detail
+                        else f"{self.display_name} authentication failed (HTTP {res.status_code})."
+                    )
                     raise ProviderAuthError(
-                        f"{self.display_name} authentication failed (HTTP {res.status_code}).",
+                        msg,
                         provider=self.provider_id,
                         status_code=res.status_code,
                     )
@@ -402,8 +488,13 @@ class OpenAICompatibleProvider(ModelProvider):
                         await asyncio.sleep(delay)
                     continue
                 if res.status_code == 429:
+                    msg = (
+                        f"{self.display_name} rate limit reached (HTTP 429): {detail}"
+                        if detail
+                        else f"{self.display_name} rate limit reached (HTTP 429)."
+                    )
                     raise ProviderRateLimitError(
-                        f"{self.display_name} rate limit reached (HTTP 429).",
+                        msg,
                         provider=self.provider_id,
                         status_code=429,
                     )
@@ -474,12 +565,39 @@ class OpenAICompatibleProvider(ModelProvider):
                         "model_count": len(models),
                         "sample_models": models[:12],
                     }
+                detail = _extract_api_error_detail(resp.text)
                 if resp.status_code in (401, 403):
+                    msg = (
+                        f"Authentication failed (HTTP {resp.status_code}): {detail}"
+                        if detail
+                        else f"Authentication failed (HTTP {resp.status_code}). Check your API key."
+                    )
                     return {
                         "status": "offline",
                         "provider": self.provider_id,
                         "display_name": self.display_name,
-                        "message": f"Authentication failed (HTTP {resp.status_code}). Check your API key.",
+                        "message": msg,
+                    }
+                if resp.status_code == 400 and any(
+                    marker in resp.text.lower() for marker in _INVALID_API_KEY_MARKERS
+                ):
+                    return {
+                        "status": "offline",
+                        "provider": self.provider_id,
+                        "display_name": self.display_name,
+                        "message": f"Invalid API key: {detail}",
+                    }
+                if resp.status_code == 429:
+                    msg = (
+                        f"Rate limited / quota exceeded (HTTP 429): {detail}"
+                        if detail
+                        else "Rate limited / quota exceeded (HTTP 429)."
+                    )
+                    return {
+                        "status": "offline",
+                        "provider": self.provider_id,
+                        "display_name": self.display_name,
+                        "message": msg,
                     }
                 # Fallback lightweight probe if /models isn't supported (e.g. custom proxy)
                 ping_res = await client.post(
@@ -500,11 +618,12 @@ class OpenAICompatibleProvider(ModelProvider):
                         "model_count": 1,
                         "sample_models": [self.model],
                     }
+                ping_detail = _extract_api_error_detail(ping_res.text)
                 return {
                     "status": "offline",
                     "provider": self.provider_id,
                     "display_name": self.display_name,
-                    "message": f"HTTP {ping_res.status_code}: {ping_res.text[:160]}",
+                    "message": f"HTTP {ping_res.status_code}: {ping_detail}" if ping_detail else f"HTTP {ping_res.status_code}",
                 }
         except ProviderAuthError as auth_err:
             return {

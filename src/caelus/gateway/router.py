@@ -632,52 +632,73 @@ class ModelGateway(ModelProvider):
         max_tokens: Optional[int] = None,
         allow_cloud_vision: bool = False,
         allow_cloud_vault: bool = False,
+        fallback_model_override: Optional[str] = None,
+        cloud_provider_override: Optional[str] = None,
     ) -> ChatResponse:
         effective_policy = policy_override or self.policy
         has_images = _messages_contain_image(messages)
-        if effective_policy == RoutingPolicy.CLOUD_ONLY:
-            if has_images and not allow_cloud_vision:
-                raise CaelusError(
-                    "Cloud vision upload blocked: explicit allow_cloud_vision consent is required."
-                )
-            safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
-            resp = await self.openrouter.complete_chat(safe_messages, tools, temperature, max_tokens)
-            c_pid = str(getattr(self.openrouter, "provider_id", None) or "openrouter")
-            c_model = str(getattr(self.openrouter, "model", None) or "")
-            self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
-            return resp
-        local_kwargs = await self._resolve_local_vision_kwargs(has_images)
-        await self._prepare_local_governor(local_kwargs)
-        if local_kwargs and not isinstance(self.ollama, type):
-            import inspect
-            try:
-                sig_p = inspect.signature(self.ollama.complete_chat).parameters
-                accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
-                if not accepts_varkw:
-                    local_kwargs = {k: v for k, v in local_kwargs.items() if k in sig_p}
-            except Exception:
-                pass
-        if effective_policy == RoutingPolicy.LOCAL_ONLY:
-            resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
-            self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
-            return resp
+        cloud_prov = self.openrouter
+        temp_cloud_prov: Optional[Any] = None
+        if effective_policy != RoutingPolicy.LOCAL_ONLY and (cloud_provider_override or fallback_model_override):
+            active_cfg = self._resolve_cfg()
+            base_id = (
+                cloud_provider_override
+                or getattr(self.openrouter, "provider_id", None)
+                or getattr(active_cfg, "cloud_provider", "openrouter")
+            )
+            temp_cloud_prov = build_cloud_provider_from_config(
+                active_cfg,
+                provider_id=base_id,
+                model_override=fallback_model_override or getattr(self.openrouter, "model", None),
+            )
+            cloud_prov = temp_cloud_prov
         try:
-            resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
-            self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
-            return resp
-        except (ProviderUnavailableError, ContextWindowExceededError, CaelusError, Exception) as exc:
-            if has_images and not allow_cloud_vision:
-                if isinstance(exc, ContextWindowExceededError):
-                    raise
-                raise CaelusError(
-                    f"Local vision inference failed ({exc}) and cloud vision fallback is blocked."
-                ) from exc
-            safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
-            resp = await self.openrouter.complete_chat(safe_messages, tools, temperature, max_tokens)
-            c_pid = str(getattr(self.openrouter, "provider_id", None) or "openrouter")
-            c_model = str(getattr(self.openrouter, "model", None) or "")
-            self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
-            return resp
+            if effective_policy == RoutingPolicy.CLOUD_ONLY:
+                if has_images and not allow_cloud_vision:
+                    raise CaelusError(
+                        "Cloud vision upload blocked: explicit allow_cloud_vision consent is required."
+                    )
+                safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
+                resp = await cloud_prov.complete_chat(safe_messages, tools, temperature, max_tokens)
+                c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
+                c_model = str(getattr(cloud_prov, "model", None) or "")
+                self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
+                return resp
+            local_kwargs = await self._resolve_local_vision_kwargs(has_images)
+            await self._prepare_local_governor(local_kwargs)
+            if local_kwargs and not isinstance(self.ollama, type):
+                import inspect
+                try:
+                    sig_p = inspect.signature(self.ollama.complete_chat).parameters
+                    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
+                    if not accepts_varkw:
+                        local_kwargs = {k: v for k, v in local_kwargs.items() if k in sig_p}
+                except Exception:
+                    pass
+            if effective_policy == RoutingPolicy.LOCAL_ONLY:
+                resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
+                self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
+                return resp
+            try:
+                resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
+                self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
+                return resp
+            except (ProviderUnavailableError, ContextWindowExceededError, CaelusError, Exception) as exc:
+                if has_images and not allow_cloud_vision:
+                    if isinstance(exc, ContextWindowExceededError):
+                        raise
+                    raise CaelusError(
+                        f"Local vision inference failed ({exc}) and cloud vision fallback is blocked."
+                    ) from exc
+                safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
+                resp = await cloud_prov.complete_chat(safe_messages, tools, temperature, max_tokens)
+                c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
+                c_model = str(getattr(cloud_prov, "model", None) or "")
+                self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
+                return resp
+        finally:
+            if temp_cloud_prov is not None and hasattr(temp_cloud_prov, "aclose"):
+                await temp_cloud_prov.aclose()
 
     async def aclose(self) -> None:
         """Closes both primary and fallback provider connection pools."""

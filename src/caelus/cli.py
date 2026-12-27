@@ -791,6 +791,10 @@ class CaelusREPL:
             else:
                 import getpass
                 token = getpass.getpass(f"Enter API key for {service}: ")
+            token = (token or "").strip()
+            if not token:
+                self.console.print("[red]API key cannot be empty.[/red]")
+                return False
             if self.client is not None:
                 try:
                     res = self.client.call("caelus.set_api_key", {"provider": service, "api_key": token})
