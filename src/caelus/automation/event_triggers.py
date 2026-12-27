@@ -209,7 +209,7 @@ def _matches_pattern(pattern: str, text: str) -> bool:
         return pat.lower() in text.lower()
 
 
-def _render_prompt_template(template: str, fields: Dict[str, str]) -> str:
+def _render_prompt_template(template: str, fields: dict[str, str]) -> str:
     return _PLACEHOLDER_RE.sub(lambda m: fields[m.group(1)], str(template or ""))
 
 

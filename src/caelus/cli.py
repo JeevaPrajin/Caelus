@@ -80,6 +80,25 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="caelus",
         description="CAELUS — Personal AI Desktop Assistant for Windows 11",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "subcommands:\n"
+            "  daemon [start|stop|status]      Manage background CaelusCoreService daemon\n"
+            "  serve [--host] [--port]         Start local OpenAI-compatible HTTP gateway\n"
+            "  bench [--file] [--json]         Summarize 6-clock turn latency JSONL traces\n"
+            "  mcp [serve|presets|servers|tools|disconnect]\n"
+            "                                  Run stdio MCP server or manage MCP presets/servers\n"
+            "  voice doctor [--seconds N]      Run end-to-end audio/STT/TTS diagnostics\n"
+            "  proactive [rules|notifications|tick|ack]\n"
+            "                                  Manage proactive rules and notifications\n"
+            "  kg [query|subgraph]             Query local Knowledge Graph & GraphRAG\n"
+            "  skills [list|replay]            List or replay induced procedural skills\n"
+            "  memory [query]                  Query persistent Continuum Memory\n"
+            "  browser [open|close]            Run firewall-guarded browser tasks\n"
+            "  backup [create|verify|restore]  Manage encrypted .cbak backups\n"
+            "  diagnostics export              Export secret-scrubbed diagnostics zip\n"
+            "  chat | repl | ask <prompt>      Interactive REPL or single-prompt mode"
+        ),
     )
     parser.add_argument("--version", action="version", version=f"Caelus v{__version__}")
     parser.add_argument("--model", type=str, default=None, help="Local Ollama model name")
@@ -1874,7 +1893,8 @@ def main():
         elif subcmd == "ask":
             sys.argv[1] = "--prompt"
 
-    if len(sys.argv) > 1 and sys.argv[1] == "daemon":
+    subcmd = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+    if subcmd == "daemon":
         try:
             code = asyncio.run(handle_daemon_command(sys.argv[2:]))
             if code != 0:
@@ -1882,8 +1902,6 @@ def main():
         except KeyboardInterrupt:
             pass
         return
-
-    subcmd = sys.argv[1].lower() if len(sys.argv) > 1 else ""
     if subcmd == "proactive":
         code = handle_proactive_command(sys.argv[2:])
         if code != 0:
