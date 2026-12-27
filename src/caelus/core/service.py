@@ -103,6 +103,21 @@ def _decode_wav_to_int16(wav_bytes: bytes) -> tuple[bytes, int]:
             mono.byteswap()
         return mono.tobytes(), int(sample_rate)
     raise ValueError(f"Unsupported WAV channel count: {nchannels} (expected mono or stereo).")
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    """Return True if callable (or its Mock side_effect) accepts keyword argument `name`."""
+    import inspect
+
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 _ACTIVE_TURN_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_ACTIVE_TURN_SESSION_ID",
     default=None,
@@ -577,6 +592,8 @@ class CaelusCoreService:
         self._ambient_store: Optional[Any] = None
         self._workflow_miner: Optional[Any] = None
         self._tts_registry: Optional[Any] = None
+        self._speak_test_tts: Optional[Any] = None
+        self._speak_test_tts_key: Optional[Tuple[Any, Any, Any]] = None
         self._event_trigger_engine: Optional[Any] = None
 
     def _get_v2_lock(self) -> threading.Lock:
@@ -3576,6 +3593,8 @@ class CaelusCoreService:
         with self._get_v2_lock():
             self._voice_status_cache = None
             self._tts_registry = None
+            self._speak_test_tts = None
+            self._speak_test_tts_key = None
 
         vp = getattr(self, "_voice_pipeline", None)
         if vp is not None:
@@ -3647,13 +3666,26 @@ class CaelusCoreService:
                 fallback_detail = f"TTS provider '{active_provider}' is not available; fell back to built-in TTS."
                 logger.warning(fallback_detail)
 
-        tts = TextToSpeech(
-            voice=use_voice,
-            speed=use_speed,
-            sample_rate=getattr(sp, "tts_sample_rate", 24000),
-            model_path=getattr(sp, "tts_model_path", None),
-            voices_path=getattr(sp, "tts_voices_path", None),
-        )
+        model_path_cfg = getattr(sp, "tts_model_path", None)
+        voices_path_cfg = getattr(sp, "tts_voices_path", None)
+        sample_rate_cfg = getattr(sp, "tts_sample_rate", 24000)
+        cache_key = (model_path_cfg, voices_path_cfg, sample_rate_cfg)
+        with self._get_v2_lock():
+            cached_tts = getattr(self, "_speak_test_tts", None)
+            if cached_tts is not None and getattr(self, "_speak_test_tts_key", None) == cache_key:
+                tts = cached_tts
+                tts.voice = use_voice
+                tts.speed = use_speed
+            else:
+                tts = TextToSpeech(
+                    voice=use_voice,
+                    speed=use_speed,
+                    sample_rate=sample_rate_cfg,
+                    model_path=model_path_cfg,
+                    voices_path=voices_path_cfg,
+                )
+                self._speak_test_tts = tts
+                self._speak_test_tts_key = cache_key
         chunks: List[bytes] = []
         async for ch in tts.synthesize_stream(phrase):
             if ch:
@@ -3700,7 +3732,7 @@ class CaelusCoreService:
                 vp.capture.start_recording()
                 t_wait0 = time.monotonic()
                 while self._ptt_active and (time.monotonic() - t_wait0) < 10.0:
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.02)
                 pcm_bytes = vp.capture.stop_recording()
                 timings["capture_ms"] = round((time.perf_counter() - t_cap0) * 1000.0, 2)
                 stage = "transcribing"
@@ -3768,7 +3800,7 @@ class CaelusCoreService:
                         await vp.speak(spoken_ack)
                     return
 
-            splitter = SentenceSplitter(min_clause_words=4, sentences_only=True)
+            splitter = SentenceSplitter(min_clause_words=4, sentences_only=False)
             if hasattr(vp, "set_companion_voice"):
                 try:
                     vp.set_companion_voice(self.active_companion_id)
@@ -3780,13 +3812,26 @@ class CaelusCoreService:
                 self.active_companion_id,
                 self.get_active_voice_id(),
             )
+            sp_cfg = getattr(self.cfg, "speech", None)
+            active_provider = _normalize_tts_provider(getattr(sp_cfg, "tts_provider", "builtin"))
+            use_voice = (self.get_active_voice_id() or str(getattr(sp_cfg, "tts_voice", "") or "")).strip()
+            use_speed = float(getattr(sp_cfg, "tts_speed", 1.0))
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
             speaking_started = False
             t_llm0 = time.perf_counter()
             can_stream_tts = hasattr(vp, "tts") and hasattr(vp, "enqueue_audio")
+            enqueue_accepts_sr = can_stream_tts and _callable_accepts_kwarg(vp.enqueue_audio, "sample_rate")
+
+            async def _enqueue_pcm(pcm: bytes, sr: Optional[int] = None) -> None:
+                if sr is not None and enqueue_accepts_sr:
+                    await vp.enqueue_audio(pcm, sample_rate=sr)
+                else:
+                    await vp.enqueue_audio(pcm)
 
             async def _speak_sentence(sentence_text: str) -> None:
                 nonlocal speaking_started, stage
-                if not sentence_text.strip():
+                cleaned = sentence_text.strip()
+                if not cleaned:
                     return
                 if not speaking_started:
                     speaking_started = True
@@ -3794,42 +3839,98 @@ class CaelusCoreService:
                     timings["llm_first_sentence_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
                     self._emit_event("voice_state", {"state": "speaking", "session_id": session_id})
                 t_tts0 = time.perf_counter()
+                if active_provider != "builtin" and can_stream_tts:
+                    from caelus.speech.tts import sanitize_for_speech
+                    spoken_text = sanitize_for_speech(cleaned)
+                    if not spoken_text:
+                        return
+                    try:
+                        provider = self._ensure_tts_registry().get_provider(active_provider)
+                        if provider is not None and provider.is_available():
+                            synth_res = await asyncio.to_thread(provider.synthesize, spoken_text, synth_voice, use_speed)
+                            pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                            if pcm_bytes:
+                                if "tts_first_chunk_ms" not in timings:
+                                    timings["tts_first_chunk_ms"] = round((time.perf_counter() - t_tts0) * 1000.0, 2)
+                                await _enqueue_pcm(pcm_bytes, sample_rate)
+                            return
+                        logger.warning(
+                            "TTS provider '%s' unavailable in PTT; falling back to built-in TTS.",
+                            active_provider,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "TTS provider '%s' failed in PTT (%s); falling back to built-in TTS.",
+                            active_provider,
+                            exc,
+                        )
                 if can_stream_tts:
-                    async for audio_chunk in vp.tts.synthesize_stream(sentence_text):
+                    async for audio_chunk in vp.tts.synthesize_stream(cleaned):
                         if audio_chunk:
                             if "tts_first_chunk_ms" not in timings:
                                 timings["tts_first_chunk_ms"] = round((time.perf_counter() - t_tts0) * 1000.0, 2)
-                            await vp.enqueue_audio(audio_chunk)
+                            await _enqueue_pcm(audio_chunk)
                 elif hasattr(vp, "speak"):
                     from caelus.speech.tts import sanitize_for_speech
-                    spoken = sanitize_for_speech(sentence_text)
+                    spoken = sanitize_for_speech(cleaned)
                     if spoken:
                         await vp.speak(spoken)
 
-            reply_parts: List[str] = []
-            final_text_fallback = ""
-            async for evt in self.dispatch_turn(session_id=effective_session_id, prompt=clean):
-                chunk = getattr(evt, "text", None) or ""
-                if chunk:
-                    reply_parts.append(str(chunk))
-                    for sent in splitter.feed(str(chunk)):
-                        await _speak_sentence(sent)
-                elif getattr(evt, "final_text", None) and not reply_parts:
-                    final_text_fallback = str(evt.final_text)
-                    for sent in splitter.feed(final_text_fallback):
-                        await _speak_sentence(sent)
+            tts_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=32)
 
-            full_reply = ("".join(reply_parts) or final_text_fallback).strip()
-            if full_reply:
-                self._emit_event(
-                    "voice_reply",
-                    {"session_id": session_id, "transcript": clean, "reply": full_reply, "done": True},
-                )
+            async def _tts_worker() -> None:
+                while True:
+                    queued = await tts_queue.get()
+                    try:
+                        if queued is None:
+                            return
+                        await _speak_sentence(queued)
+                    finally:
+                        tts_queue.task_done()
 
-            for sent in splitter.flush():
-                await _speak_sentence(sent)
-            if can_stream_tts and hasattr(vp, "wait_for_playback"):
-                await vp.wait_for_playback()
+            dispatch_kwargs: Dict[str, Any] = {"session_id": effective_session_id, "prompt": clean}
+            if _callable_accepts_kwarg(self.dispatch_turn, "chat_mode"):
+                dispatch_kwargs["chat_mode"] = "chat"
+
+            tts_task: asyncio.Task[None] = asyncio.create_task(_tts_worker())
+            try:
+                reply_parts: List[str] = []
+                final_text_fallback = ""
+                async for evt in self.dispatch_turn(**dispatch_kwargs):
+                    chunk = getattr(evt, "text", None) or ""
+                    if chunk:
+                        reply_parts.append(str(chunk))
+                        for sent in splitter.feed(str(chunk)):
+                            if sent.strip() and not tts_task.done():
+                                await tts_queue.put(sent)
+                    elif getattr(evt, "final_text", None) and not reply_parts:
+                        final_text_fallback = str(evt.final_text)
+                        for sent in splitter.feed(final_text_fallback):
+                            if sent.strip() and not tts_task.done():
+                                await tts_queue.put(sent)
+
+                full_reply = ("".join(reply_parts) or final_text_fallback).strip()
+                if full_reply:
+                    self._emit_event(
+                        "voice_reply",
+                        {"session_id": session_id, "transcript": clean, "reply": full_reply, "done": True},
+                    )
+
+                for sent in splitter.flush():
+                    if sent.strip() and not tts_task.done():
+                        await tts_queue.put(sent)
+                if not tts_task.done():
+                    await tts_queue.put(None)
+                await tts_task
+                if can_stream_tts and hasattr(vp, "wait_for_playback"):
+                    await vp.wait_for_playback()
+            finally:
+                if not tts_task.done():
+                    tts_task.cancel()
+                    try:
+                        await tts_task
+                    except asyncio.CancelledError:
+                        pass
             timings["total_ms"] = round((time.perf_counter() - t_turn0) * 1000.0, 2)
             self._last_voice_timings = dict(timings)
             logger.info("Voice PTT turn completed: %s", timings)
@@ -4506,6 +4607,8 @@ class CaelusCoreService:
             with self._get_v2_lock():
                 self._voice_status_cache = None
                 self._tts_registry = None
+                self._speak_test_tts = None
+                self._speak_test_tts_key = None
             return {
                 "pack_id": clean_id,
                 "status": "installed",
