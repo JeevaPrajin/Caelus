@@ -2003,6 +2003,45 @@ class NamedPipeServer:
 
             self._submit_rpc(_run_list_tts)
 
+        elif method == "caelus.list_voice_packs":
+            def _run_list_voice_packs() -> None:
+                try:
+                    res = self.core_service.list_voice_packs()
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except Exception as exc:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
+
+            self._submit_rpc(_run_list_voice_packs)
+
+        elif method == "caelus.install_voice_pack":
+            def _run_install_voice_pack() -> None:
+                try:
+                    p = params if isinstance(params, dict) else {}
+                    pack_id = str(p.get("pack_id") or "")
+                    activate = bool(p.get("activate", True))
+                    loop = self._ensure_loop()
+
+                    def _emit_prog(prog: Dict[str, Any]) -> None:
+                        self.push_event("voice_pack_progress", prog)
+
+                    res = asyncio.run_coroutine_threadsafe(
+                        self.core_service.install_voice_pack(
+                            pack_id,
+                            activate=activate,
+                            progress_cb=_emit_prog,
+                        ),
+                        loop,
+                    ).result(timeout=600.0)
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
+                except ValueError as ve:
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(ve)}}
+                except Exception as exc:
+                    resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
+
+            threading.Thread(target=_run_install_voice_pack, daemon=True).start()
+
         elif method == "caelus.evaluate_os_event":
             def _run_eval_event() -> None:
                 try:

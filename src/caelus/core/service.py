@@ -4431,6 +4431,94 @@ class CaelusCoreService:
             "active_provider": active_provider,
         }
 
+    def _models_dir(self) -> Path:
+        data_dir = getattr(getattr(self, "cfg", None), "data_dir", None)
+        return (Path(data_dir) / "models") if data_dir else (Path.home() / ".caelus" / "models")
+
+    def list_voice_packs(self) -> Dict[str, Any]:
+        """Lists opt-in voice packs and their live installation status."""
+        from caelus.speech import voice_packs
+
+        cosy_avail = False
+        try:
+            registry = self._ensure_tts_registry()
+            cosy = registry.get_provider("cosyvoice")
+            if cosy is not None and hasattr(cosy, "is_available"):
+                cosy_avail = bool(cosy.is_available())
+        except Exception as exc:
+            logger.debug("Could not probe CosyVoice availability: %s", exc)
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        models_dir = self._models_dir()
+        packs = voice_packs.list_voice_packs(
+            models_dir,
+            cfg_speech=sp,
+            cosyvoice_available=cosy_avail,
+        )
+        return {
+            "packs": packs,
+            "active_provider": active_provider,
+            "models_dir": str(models_dir),
+        }
+
+    async def install_voice_pack(
+        self,
+        pack_id: str,
+        activate: bool = True,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        transport: Any = None,
+    ) -> Dict[str, Any]:
+        """Downloads and installs an opt-in voice pack, persisting paths into SpeechConfig."""
+        from caelus.speech import voice_packs
+
+        with self._get_v2_lock():
+            if getattr(self, "_voice_pack_installing", False):
+                raise RuntimeError("A voice pack installation is already in progress.")
+            self._voice_pack_installing = True
+
+        try:
+            install_res = await voice_packs.install_voice_pack(
+                pack_id,
+                self._models_dir(),
+                progress_cb=progress_cb,
+                transport=transport,
+            )
+            sp = getattr(self.cfg, "speech", None)
+            paths = install_res.get("paths") or {}
+            clean_id = install_res["pack_id"]
+            if sp is not None:
+                if clean_id == "kokoro_neural":
+                    if paths.get("tts_model_path"):
+                        sp.tts_model_path = paths["tts_model_path"]
+                    if paths.get("tts_voices_path"):
+                        sp.tts_voices_path = paths["tts_voices_path"]
+                    if activate:
+                        sp.tts_provider = "builtin"
+                elif clean_id == "piper_en_us":
+                    if paths.get("piper_binary_path"):
+                        sp.piper_binary_path = paths["piper_binary_path"]
+                    if paths.get("piper_model_path"):
+                        sp.piper_model_path = paths["piper_model_path"]
+                    if activate:
+                        sp.tts_provider = "piper"
+            self._save_config()
+            with self._get_v2_lock():
+                self._voice_status_cache = None
+                self._tts_registry = None
+            return {
+                "pack_id": clean_id,
+                "status": "installed",
+                "provider": install_res["provider"],
+                "paths": paths,
+                "voice_settings": self.get_voice_settings(),
+                "packs": self.list_voice_packs()["packs"],
+                "providers": self.list_tts_providers()["providers"],
+            }
+        finally:
+            with self._get_v2_lock():
+                self._voice_pack_installing = False
+
     def evaluate_os_event(
         self,
         kind: str,
