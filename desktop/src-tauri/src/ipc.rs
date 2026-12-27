@@ -1062,7 +1062,7 @@ impl CaelusIpcClient {
                 "quarantine_mode": false,
                 "quarantine_reason": "",
                 "audit_ledger_locked": false,
-                "version": "1.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }));
         }
 
@@ -1078,7 +1078,7 @@ impl CaelusIpcClient {
                     "quarantine_mode": false,
                     "quarantine_reason": "",
                     "audit_ledger_locked": false,
-                    "version": "1.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }))
             }
         }

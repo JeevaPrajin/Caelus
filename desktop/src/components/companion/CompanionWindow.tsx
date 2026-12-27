@@ -979,7 +979,7 @@ export const CompanionWindow: React.FC = () => {
         <div className="cockpit-title-group">
           <span className="cockpit-reticle-glyph">⌖</span>
           <div className="cockpit-title-text">
-            <span className="cockpit-brand">■ CAELUS CORE v1.1.0</span>
+            <span className="cockpit-brand">■ CAELUS CORE v2.0.0</span>
             <span className="cockpit-sub">PROFILE A [512MB] • WIN32 PIPE</span>
           </div>
         </div>

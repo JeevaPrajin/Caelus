@@ -2839,6 +2839,8 @@ class CaelusCoreService:
 
     def health_check(self) -> Dict[str, Any]:
         """Returns structured health diagnostics for the running service daemon."""
+        from caelus import __version__
+
         kg_stats: Dict[str, Any] = {"nodes": 0, "edges": 0}
         if (
             self.memory_store is not None
@@ -2882,7 +2884,7 @@ class CaelusCoreService:
             "repo_head": getattr(self, "_git_commit", "unknown"),
             "started_at": getattr(self, "_started_at", None),
             "recent_turn_timelines": list(getattr(self, "_recent_turn_timelines", [])),
-            "version": "1.1.0",
+            "version": __version__,
         }
 
     def record_turn_timeline(self, timeline: Dict[str, Any]) -> None:
