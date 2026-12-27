@@ -334,3 +334,14 @@ async def test_swarm_coordinator_emits_swarm_completed_on_invalid_role_id() -> N
     assert ev_types[0] == "swarm_started"
     assert "worker_failed" in ev_types
     assert ev_types[-1] == "swarm_completed"
+
+
+def test_architect_coding_intent_stays_within_golden_tool_cap(tmp_path: Path) -> None:
+    fw = ExecutionFirewall(workspace_root=tmp_path)
+    coding_names = {d.name for d in fw.get_tool_definitions(role_id="architect", task_intent="coding")}
+    assert len(coding_names) <= 16
+    assert "web_search" in coding_names
+    assert "run_swarm" not in coding_names
+
+    swarm_names = {d.name for d in fw.get_tool_definitions(role_id="architect", task_intent="swarm")}
+    assert "run_swarm" in swarm_names

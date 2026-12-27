@@ -289,7 +289,7 @@ _INTENT_TOOL_SETS: Dict[str, FrozenSet[str]] = {
     }),
     "coding": _BASE_ADDITIVE_TOOLS | frozenset({
         "edit_file", "grep_search", "find_symbols", "get_file_outline",
-        "run_build_tests", "powershell_exec", "web_search", "run_swarm", "tool_search", "call_deferred_tool",
+        "run_build_tests", "powershell_exec", "web_search", "tool_search", "call_deferred_tool",
     }),
     "desktop": _BASE_ADDITIVE_TOOLS | frozenset({
         "uia_inspect_window", "screen_som_annotate", "uia_click_mark",
@@ -302,7 +302,7 @@ _INTENT_TOOL_SETS: Dict[str, FrozenSet[str]] = {
     "default": _BASE_ADDITIVE_TOOLS | frozenset({
         "edit_file", "grep_search", "search_obsidian_vault", "query_knowledge_graph",
         "search_local_history", "powershell_exec", "run_build_tests",
-        "web_search", "http_fetch", "run_swarm", "tool_search", "call_deferred_tool",
+        "web_search", "http_fetch", "tool_search", "call_deferred_tool",
     }),
 }
 
