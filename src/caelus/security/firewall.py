@@ -2064,6 +2064,27 @@ class ToolExecutor:
 
 _VALID_SWARM_ROLES = frozenset({"architect", "scholar", "advisor", "companion"})
 _VALID_SWARM_COMPANIONS = frozenset({"satura", "thena", "luna", "orbita"})
+_SWARM_WRITE_VERB_RE = re.compile(
+    r"\b(?:write|create|save|generate|edit|update|modify|append)\b",
+    re.IGNORECASE,
+)
+_SWARM_FILE_CUE_RE = re.compile(
+    r"(?:\b(?:file|files|note|notes|markdown|workspace)\b|\.(?:md|txt|py|json|ts|js|html|css|yaml|yml)\b)",
+    re.IGNORECASE,
+)
+_SWARM_EXPLICIT_WRITE_CUES = (
+    "write_file",
+    "in this workspace",
+    "create file",
+    "save to",
+)
+
+
+def _prompt_requests_file_write(prompt: str) -> bool:
+    """Returns True when a worker prompt asks to create or mutate a workspace file."""
+    if not prompt:
+        return False
+    return bool(_SWARM_WRITE_VERB_RE.search(prompt) and _SWARM_FILE_CUE_RE.search(prompt))
 
 
 def _coerce_swarm_role(raw_role: Any) -> str:
@@ -2108,9 +2129,20 @@ def _normalize_swarm_args(arguments: Dict[str, Any]) -> Tuple[List[Dict[str, Any
         prompt = str(item.get("prompt") or "").strip()
         if not prompt:
             raise ValueError(f"tasks[{idx - 1}].prompt must be a non-empty string.")
+        raw_role = item.get("role_id")
+        cleaned_raw_role = str(raw_role or "").strip().lower()
+        role_id = _coerce_swarm_role(raw_role)
+        if role_id in ("scholar", "companion"):
+            low_prompt = prompt.lower()
+            explicit_write = any(cue in low_prompt for cue in _SWARM_EXPLICIT_WRITE_CUES)
+            if explicit_write or (
+                cleaned_raw_role not in _VALID_SWARM_ROLES
+                and _prompt_requests_file_write(prompt)
+            ):
+                role_id = "architect"
         entry: Dict[str, Any] = {
             "task_id": str(item.get("task_id") or "").strip() or f"worker-{idx}",
-            "role_id": _coerce_swarm_role(item.get("role_id")),
+            "role_id": role_id,
             "companion_id": _coerce_swarm_companion(item.get("companion_id")),
             "prompt": prompt,
         }

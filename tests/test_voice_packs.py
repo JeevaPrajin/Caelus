@@ -236,3 +236,38 @@ def test_service_install_voice_pack_updates_config_and_live_providers(
     listed_packs = {p["id"]: p for p in svc.list_voice_packs()["packs"]}
     assert listed_packs["piper_en_us"]["installed"] is True
     assert listed_packs["piper_en_us"]["active"] is True
+
+
+def test_install_piper_allows_hf_co_xethub_redirect_and_blocks_spoofed_or_http(tmp_path: Path) -> None:
+    zip_payload = _make_zip_bytes({"piper/piper.exe": b"MZ-piper"})
+    onnx_bytes = b"piper-onnx-xethub"
+    cfg_bytes = b'{"audio": {"sample_rate": 22050}}'
+    redirect_target = "https://cas-bridge.xethub.hf.co/xet-bridge-us/en_US-lessac-medium.onnx"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("piper_windows_amd64.zip"):
+            return httpx.Response(200, content=zip_payload, headers={"content-length": str(len(zip_payload))})
+        if url.endswith("en_US-lessac-medium.onnx") and request.url.host == "huggingface.co":
+            return httpx.Response(302, headers={"location": redirect_target})
+        if url == redirect_target:
+            return httpx.Response(200, content=onnx_bytes, headers={"content-length": str(len(onnx_bytes))})
+        if url.endswith("en_US-lessac-medium.onnx.json"):
+            return httpx.Response(200, content=cfg_bytes, headers={"content-length": str(len(cfg_bytes))})
+        return httpx.Response(404)
+
+    res = asyncio.run(
+        voice_packs.install_voice_pack(
+            "piper_en_us",
+            tmp_path,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert res["pack_id"] == "piper_en_us"
+    assert res["status"] == "installed"
+    assert Path(res["paths"]["piper_model_path"]).read_bytes() == onnx_bytes
+
+    with pytest.raises(ValueError, match="non-allowlisted"):
+        voice_packs._validate_download_url("https://evil-hf.co/file")
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        voice_packs._validate_download_url("http://cas-bridge.xethub.hf.co/file")

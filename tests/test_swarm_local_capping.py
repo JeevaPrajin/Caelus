@@ -345,3 +345,44 @@ def test_architect_coding_intent_stays_within_golden_tool_cap(tmp_path: Path) ->
 
     swarm_names = {d.name for d in fw.get_tool_definitions(role_id="architect", task_intent="swarm")}
     assert "run_swarm" in swarm_names
+
+
+@pytest.mark.asyncio
+async def test_firewall_run_swarm_promotes_file_writing_worker_to_architect(tmp_path: Path) -> None:
+    captured_tasks: List[Dict[str, Any]] = []
+
+    async def _fake_swarm(
+        tasks: List[Dict[str, Any]],
+        max_concurrency: int = 3,
+        parent_session_id: str = "swarm",
+    ) -> Dict[str, Any]:
+        captured_tasks.extend(tasks)
+        return {
+            "swarm_id": "swarm-promote",
+            "succeeded": len(tasks),
+            "failed": 0,
+            "total_duration_ms": 5,
+            "outcomes": [],
+            "merged_summary": "ok",
+        }
+
+    fw = ExecutionFirewall(workspace_root=tmp_path)
+    fw.set_swarm_handler(_fake_swarm)
+    await fw.execute_tool(
+        "run_swarm",
+        {
+            "tasks": [
+                {
+                    "prompt": "search Mr Robot awards and create file elliot_profile.md in this workspace",
+                    "role_id": "scholar",
+                },
+                {"prompt": "summarize Mr Robot awards", "role_id": "scholar"},
+                {"prompt": "Write notes.md", "role_id": "researcher"},
+            ],
+        },
+        session_id="proj-promote",
+    )
+    assert len(captured_tasks) == 3
+    assert captured_tasks[0]["role_id"] == "architect"
+    assert captured_tasks[1]["role_id"] == "scholar"
+    assert captured_tasks[2]["role_id"] == "architect"

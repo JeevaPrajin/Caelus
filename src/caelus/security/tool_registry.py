@@ -430,7 +430,7 @@ class ToolRegistry:
         self.register(ToolCapability(
             name="run_swarm",
             tier=PermissionTier.TIER_1_READ_ONLY,
-            description="Run 1 to 6 parallel worker agents (each with workspace write_file, read_file, and web_search tools) to complete multi-part tasks like writing multiple files or researching several topics at once.",
+            description="Run 1 to 6 parallel worker agents (each with workspace write_file, read_file, and web_search tools) to complete multi-part tasks like writing multiple files or researching several topics at once. Always use role_id='architect' for any worker that needs to create, write, or edit workspace files (scholar is read-only).",
             parameters_schema={
                 "type": "object",
                 "required": ["tasks"],

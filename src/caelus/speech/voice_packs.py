@@ -30,13 +30,15 @@ _ALLOWED_EXACT_HOSTS = frozenset(
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "huggingface.co",
+        "hf.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.huggingface.co",
         "cas-bridge.xethub.huggingface.co",
     }
 )
 _ALLOWED_HOST_SUFFIXES = (
-    ".xethub.huggingface.co",
+    ".huggingface.co",
+    ".hf.co",
     ".githubusercontent.com",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
