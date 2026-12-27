@@ -2106,6 +2106,7 @@ class NamedPipeServer:
         async def _run():
             tok = _CURRENT_TURN_CTX.set((stream, session_id))
             had_turn_error = False
+            completion_notices: list[str] = []
             t_dispatch = time.perf_counter()
             t_provider_req: Optional[float] = None
             t_first_token: Optional[float] = None
@@ -2170,6 +2171,8 @@ class NamedPipeServer:
                         )
                         self._write_frame(stream, status_frame)
 
+                    elif isinstance(event, TurnCompleted):
+                        completion_notices = list(event.notices or [])
                     elif isinstance(event, ToolRequested):
                         tr_frame = Frame(
                             frame_type=FrameType.STREAM_DELTA,
@@ -2260,7 +2263,7 @@ class NamedPipeServer:
                     end_frame = Frame(
                         frame_type=FrameType.STREAM_END,
                         request_id=req_id,
-                        payload={"status": "completed"},
+                        payload={"status": "completed", "notices": completion_notices},
                     )
                     self._write_frame(stream, end_frame)
                     t_ipc_send = time.perf_counter()
