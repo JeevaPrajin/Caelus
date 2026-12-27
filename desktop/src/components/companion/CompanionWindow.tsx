@@ -46,6 +46,14 @@ export const CompanionWindow: React.FC = () => {
     return "satura";
   });
   const [companionState, setCompanionState] = useState<CompanionVisualState>("IDLE");
+  const [pendingApproval, setPendingApproval] = useState<{
+    id: string;
+    toolName: string;
+    reason: string;
+    requiresDoubleConfirm: boolean;
+  } | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [liveStatusText, setLiveStatusText] = useState<string>("");
   const [speechBubbleText, setSpeechBubbleText] = useState(
     "CAELUS Core operational. Tactical quantum runtime online."
   );
@@ -86,6 +94,8 @@ export const CompanionWindow: React.FC = () => {
   const activeRequestIdRef = useRef<number>(0);
   const isGeneratingRef = useRef<boolean>(false);
   isGeneratingRef.current = isGenerating;
+  const pendingApprovalRef = useRef(pendingApproval);
+  pendingApprovalRef.current = pendingApproval;
   const characterFamilyRef = useRef<CharacterFamily>(characterFamily);
   characterFamilyRef.current = characterFamily;
 
@@ -128,14 +138,29 @@ export const CompanionWindow: React.FC = () => {
             const sid = event.payload?.sessionId;
             if (sid && sid !== "companion-pill" && sid !== "voice-ptt") return;
             if (sid !== "voice-ptt" && !isGeneratingRef.current) return;
+            const delta = event.payload?.delta || "";
+            if (delta) setLiveStatusText("");
             setCompanionState("TEXT_STREAMING");
-            setStreamingText((prev) => prev + (event.payload?.delta || ""));
+            setStreamingText((prev) => prev + delta);
           });
-          await reg<{ event?: string; kind?: string; sessionId?: string }>("caelus://turn-event", (event) => {
+          await reg<{
+            event?: string;
+            kind?: string;
+            sessionId?: string;
+            tool_name?: string;
+            message?: string;
+          }>("caelus://turn-event", (event) => {
             if (event.payload?.sessionId && event.payload.sessionId !== "companion-pill") return;
             const kind = event.payload?.event || event.payload?.kind;
             if (kind === "reset") {
               setStreamingText("");
+            } else if (kind === "tool_executed") {
+              setLiveStatusText("Synthesizing...");
+            } else if (kind === "model_loading") {
+              setLiveStatusText(event.payload?.message || "Waking up local model...");
+            } else if (kind === "tool_requested" || event.payload?.tool_name) {
+              setCompanionState("WORKING");
+              setLiveStatusText(`Running ${event.payload?.tool_name || "tool"}...`);
             }
           });
           await reg("caelus://companion-summoned", () => {
@@ -236,18 +261,44 @@ export const CompanionWindow: React.FC = () => {
             markActivity();
             setSpeechBubbleText(reply.slice(0, 140) + (reply.length > 140 ? "..." : ""));
           });
-          await reg<{ tool_name?: string }>("caelus://approval-request", (event) => {
+          await reg<{
+            id?: string;
+            approval_id?: string;
+            tool_name?: string;
+            explanation?: string;
+            requires_double_confirmation?: boolean;
+          }>("caelus://approval-request", (event) => {
+            const p = event.payload || {};
+            const id = String(p.approval_id || p.id || "").trim();
+            if (!id) return;
+            const toolName = String(p.tool_name || "workspace action");
+            const reason = String(p.explanation || "Interactive authorization required.");
+            const requiresDoubleConfirm = Boolean(p.requires_double_confirmation);
+            const nextApproval = { id, toolName, reason, requiresDoubleConfirm };
             markActivity();
+            pendingApprovalRef.current = nextApproval;
+            setPendingApproval(nextApproval);
+            setApprovalBusy(false);
+            setPromptPillOpen(true);
+            setPillView("response");
             setCompanionState("APPROVAL");
-            setSpeechBubbleText(`Approval required: ${event.payload?.tool_name || "workspace action"}`);
-            if (isGeneratingRef.current) {
+            setSpeechBubbleText(`Approval required: ${toolName}`);
+            if (requiresDoubleConfirm) {
               import("@tauri-apps/api/core")
                 .then(({ invoke }) => invoke("focus_main_dashboard"))
                 .catch(() => {});
             }
           });
-          await reg("caelus://approval-resolved", () => {
-            setCompanionState((prev) => (prev === "APPROVAL" ? "IDLE" : prev));
+          await reg<{ id?: string }>("caelus://approval-resolved", (event) => {
+            const resolvedId = event.payload?.id;
+            const currentId = pendingApprovalRef.current?.id;
+            if (currentId && resolvedId && currentId !== resolvedId) return;
+            pendingApprovalRef.current = null;
+            setPendingApproval((prev) => (!prev || !resolvedId || prev.id === resolvedId ? null : prev));
+            setApprovalBusy(false);
+            setCompanionState((prev) =>
+              prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev
+            );
           });
           await reg<{ quarantine_mode?: boolean; quarantine_reason?: string }>("caelus://quarantine", (event) => {
             if (event.payload?.quarantine_mode) {
@@ -261,6 +312,7 @@ export const CompanionWindow: React.FC = () => {
             activeRequestIdRef.current += 1;
             isGeneratingRef.current = false;
             setIsGenerating(false);
+            setLiveStatusText("");
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency abort triggered (Ctrl+Alt+Esc).");
           });
@@ -579,6 +631,7 @@ export const CompanionWindow: React.FC = () => {
     isGeneratingRef.current = true;
     setIsGenerating(true);
     setStreamingText("");
+    setLiveStatusText("");
     setPillView("response");
     setLastResponse("");
     setCompanionState("THINKING");
@@ -667,7 +720,37 @@ export const CompanionWindow: React.FC = () => {
         isGeneratingRef.current = false;
         setIsGenerating(false);
         setStreamingText("");
+        setLiveStatusText("");
       }
+    }
+  };
+
+  const handleOrbApproval = async (decision: "allow_once" | "deny") => {
+    if (!pendingApproval || approvalBusy) return;
+    if (decision === "allow_once" && pendingApproval.requiresDoubleConfirm) return;
+    const target = pendingApproval;
+    setApprovalBusy(true);
+    try {
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("submit_security_approval", {
+          id: target.id,
+          decision,
+          approved: decision === "allow_once",
+          doubleConfirmed: false,
+        });
+      }
+      pendingApprovalRef.current = null;
+      setPendingApproval((prev) => (prev?.id === target.id ? null : prev));
+      setApprovalBusy(false);
+      setLiveStatusText(
+        decision === "allow_once"
+          ? `Approved ${target.toolName}...`
+          : `Denied ${target.toolName}`
+      );
+    } catch (err) {
+      setSpeechBubbleText(`Approval failed: ${String(err)}`);
+      setApprovalBusy(false);
     }
   };
 
@@ -678,6 +761,7 @@ export const CompanionWindow: React.FC = () => {
     isGeneratingRef.current = false;
     setIsGenerating(false);
     setStreamingText("");
+    setLiveStatusText("");
     setCompanionState("IDLE");
     setMessages((prev) => [
       ...prev,
@@ -840,7 +924,7 @@ export const CompanionWindow: React.FC = () => {
           {/* Unified Prompt & Response Pill (Single Box) */}
           {promptPillOpen && (
             <div
-              className={`minimal-prompt-pill ${pillView === "response" || isGenerating ? "response-mode" : ""}`}
+              className={`minimal-prompt-pill ${pillView === "response" || isGenerating || pendingApproval ? "response-mode" : ""}`}
               onMouseDown={(e) => {
                 if (e.button === 0 && !(e.target as HTMLElement).closest("input, button")) {
                   handleOrbMouseDown(e);
@@ -851,78 +935,143 @@ export const CompanionWindow: React.FC = () => {
                 className={`pill-dot ${isGenerating ? "pulsing" : companionState.toLowerCase()}`}
               />
 
-              {pillView === "response" || isGenerating ? (
+              {pillView === "response" || isGenerating || pendingApproval ? (
                 <div className="pill-response-wrapper">
-                  <div
-                    className="pill-response-text"
-                    onClick={() => {
-                      const sel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
-                      if (sel && sel.trim().length > 0) return;
-                      if (!isGenerating) {
-                        setPillView("input");
-                        setTimeout(() => minimalInputRef.current?.focus(), 50);
-                      }
-                    }}
-                    title="Click to ask another question"
-                  >
-                    <MarkdownText
-                      content={isGenerating ? (streamingText || "Synthesizing...") : (lastResponse || speechBubbleText)}
-                      compact
-                    />
-                    {isGenerating && <span className="blinking-cursor">_</span>}
-                  </div>
-                  <div className="pill-action-group">
-                    {isGenerating ? (
-                      <button
-                        className="pill-action-btn halt"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleInterrupt();
-                          setPillView("input");
-                        }}
-                        title="Halt synthesis"
-                      >
-                        ✕
-                      </button>
-                    ) : (
-                      <>
-                        {lastResponse && lastPromptRef.current && (
-                          <button
-                            className="pill-action-btn edit"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePinBtwToChat();
-                            }}
-                            title="Pin /btw exchange to main chat"
-                          >
-                            📌
-                          </button>
+                  {pendingApproval ? (
+                    <div className="pill-approval-bar">
+                      <div className="pill-approval-info">
+                        <div className="pill-approval-title">
+                          Approval required: {pendingApproval.toolName}
+                        </div>
+                        <div className="pill-approval-reason">{pendingApproval.reason}</div>
+                      </div>
+                      <div className="pill-approval-actions">
+                        {pendingApproval.requiresDoubleConfirm ? (
+                          <>
+                            <button
+                              type="button"
+                              className="pill-approval-btn approve"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenDashboard();
+                              }}
+                            >
+                              Open Dashboard
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-approval-btn deny"
+                              disabled={approvalBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOrbApproval("deny");
+                              }}
+                            >
+                              Deny
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="pill-approval-btn approve"
+                              disabled={approvalBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOrbApproval("allow_once");
+                              }}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-approval-btn deny"
+                              disabled={approvalBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOrbApproval("deny");
+                              }}
+                            >
+                              Deny
+                            </button>
+                          </>
                         )}
-                        <button
-                          className="pill-action-btn edit"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        className="pill-response-text"
+                        onClick={() => {
+                          const sel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+                          if (sel && sel.trim().length > 0) return;
+                          if (!isGenerating) {
                             setPillView("input");
                             setTimeout(() => minimalInputRef.current?.focus(), 50);
-                          }}
-                          title="Ask follow-up (Click to type)"
-                        >
-                          ✎
-                        </button>
-                        <button
-                          className="pill-action-btn close"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setLastResponse("");
-                            setPillView("input");
-                          }}
-                          title="Clear response"
-                        >
-                          ✕
-                        </button>
-                      </>
-                    )}
-                  </div>
+                          }
+                        }}
+                        title="Click to ask another question"
+                      >
+                        <MarkdownText
+                          content={isGenerating ? (streamingText || liveStatusText || "Synthesizing...") : (lastResponse || speechBubbleText)}
+                          compact
+                        />
+                        {isGenerating && <span className="blinking-cursor">_</span>}
+                      </div>
+                      <div className="pill-action-group">
+                        {isGenerating ? (
+                          <button
+                            className="pill-action-btn halt"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleInterrupt();
+                              setPillView("input");
+                            }}
+                            title="Halt synthesis"
+                          >
+                            ✕
+                          </button>
+                        ) : (
+                          <>
+                            {lastResponse && lastPromptRef.current && (
+                              <button
+                                className="pill-action-btn edit"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePinBtwToChat();
+                                }}
+                                title="Pin /btw exchange to main chat"
+                              >
+                                📌
+                              </button>
+                            )}
+                            <button
+                              className="pill-action-btn edit"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPillView("input");
+                                setTimeout(() => minimalInputRef.current?.focus(), 50);
+                              }}
+                              title="Ask follow-up (Click to type)"
+                            >
+                              ✎
+                            </button>
+                            <button
+                              className="pill-action-btn close"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLastResponse("");
+                                setPillView("input");
+                              }}
+                              title="Clear response"
+                            >
+                              ✕
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
               ) : (
                 <>
