@@ -66,7 +66,7 @@ interface SettingsPageProps {
 }
 
 const CATEGORIES: Array<{ id: SettingsCategory; label: string; keywords: string }> = [
-  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault voice tts piper cosyvoice whisper download pack install kokoro" },
+  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault voice tts piper cosyvoice whisper download pack install kokoro desktop instant control privacy" },
   { id: "models", label: "Models & Hardware", keywords: "ollama local cloud openrouter gemini vram gpu ram policy" },
   { id: "agents", label: "Agents & Permissions", keywords: "role scholar architect advisor companion subagent rbac" },
   { id: "mcp", label: "External Tools (MCP)", keywords: "mcp server stdio sandbox tools" },
@@ -132,6 +132,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [voicePacks, setVoicePacks] = useState<VoicePackInfo[]>(FALLBACK_VOICE_PACKS);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [voicePackProgress, setVoicePackProgress] = useState<VoicePackProgressPayload | null>(null);
+  const [voicePackStatus, setVoicePackStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [showAdvancedTts, setShowAdvancedTts] = useState<boolean>(false);
   const [piperBinaryPath, setPiperBinaryPath] = useState<string>("piper");
   const [piperModelPath, setPiperModelPath] = useState<string>("");
@@ -269,6 +270,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     setInstallingPackId(packId);
     setVoiceStatus("");
+    setVoicePackStatus(null);
     setVoicePackProgress({ pack_id: packId, status: "downloading", percent: 0 });
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -304,8 +306,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         setAvailableVoices([...(vRes?.kokoro_voices || []), ...(vRes?.sapi5_voices || [])]);
       } catch {}
       setVoiceStatus("Voice pack installed and activated.");
+      setVoicePackStatus({ ok: true, msg: "Voice pack installed and activated." });
     } catch (err) {
-      setVoiceStatus(`Voice pack install failed: ${String(err)}`);
+      const msg = `Voice pack install failed: ${String(err)}`;
+      setVoiceStatus(msg);
+      setVoicePackStatus({ ok: false, msg });
     } finally {
       setInstallingPackId(null);
       setVoicePackProgress(null);
@@ -921,6 +926,43 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           />
                         </div>
                       )}
+                    </div>
+                  )}
+                  {voicePackStatus && (
+                    <div
+                      role="status"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                        fontSize: "12px",
+                        padding: "6px 10px",
+                        borderRadius: "6px",
+                        color: voicePackStatus.ok ? "#2dd4bf" : "#fb7185",
+                        background: voicePackStatus.ok
+                          ? "rgba(45, 212, 191, 0.1)"
+                          : "rgba(251, 113, 133, 0.1)",
+                        border: `1px solid ${voicePackStatus.ok ? "rgba(45, 212, 191, 0.28)" : "rgba(251, 113, 133, 0.28)"}`,
+                      }}
+                    >
+                      <span>{voicePackStatus.msg}</span>
+                      <button
+                        type="button"
+                        aria-label="Dismiss voice pack status"
+                        onClick={() => setVoicePackStatus(null)}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          color: "inherit",
+                          cursor: "pointer",
+                          fontSize: "14px",
+                          lineHeight: 1,
+                          padding: "0 2px",
+                        }}
+                      >
+                        ×
+                      </button>
                     </div>
                   )}
                   {voicePacks.some(

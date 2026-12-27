@@ -23,6 +23,7 @@ import {
 } from "../characters/CelestialCharacters";
 import { SaturaParticleCanvas } from "../characters/satura/SaturaParticleCanvas";
 import { MarkdownText } from "../common/MarkdownText";
+import { parseCompanionPrompt } from "../../utils/markdownTable";
 import { CompanionVisualState } from "./CompanionOrb";
 
 export interface CompanionMessage {
@@ -83,6 +84,8 @@ export const CompanionWindow: React.FC = () => {
   const minimalInputRef = useRef<HTMLInputElement | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
   const activeRequestIdRef = useRef<number>(0);
+  const isGeneratingRef = useRef<boolean>(false);
+  isGeneratingRef.current = isGenerating;
   const characterFamilyRef = useRef<CharacterFamily>(characterFamily);
   characterFamilyRef.current = characterFamily;
 
@@ -124,6 +127,7 @@ export const CompanionWindow: React.FC = () => {
           await reg<{ delta: string; sessionId?: string }>("caelus://stream-delta", (event) => {
             const sid = event.payload?.sessionId;
             if (sid && sid !== "companion-pill" && sid !== "voice-ptt") return;
+            if (sid !== "voice-ptt" && !isGeneratingRef.current) return;
             setCompanionState("TEXT_STREAMING");
             setStreamingText((prev) => prev + (event.payload?.delta || ""));
           });
@@ -236,6 +240,11 @@ export const CompanionWindow: React.FC = () => {
             markActivity();
             setCompanionState("APPROVAL");
             setSpeechBubbleText(`Approval required: ${event.payload?.tool_name || "workspace action"}`);
+            if (isGeneratingRef.current) {
+              import("@tauri-apps/api/core")
+                .then(({ invoke }) => invoke("focus_main_dashboard"))
+                .catch(() => {});
+            }
           });
           await reg("caelus://approval-resolved", () => {
             setCompanionState((prev) => (prev === "APPROVAL" ? "IDLE" : prev));
@@ -250,6 +259,7 @@ export const CompanionWindow: React.FC = () => {
           });
           await reg("caelus://emergency-abort", () => {
             activeRequestIdRef.current += 1;
+            isGeneratingRef.current = false;
             setIsGenerating(false);
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency abort triggered (Ctrl+Alt+Esc).");
@@ -549,8 +559,9 @@ export const CompanionWindow: React.FC = () => {
   const handleSendMessage = async (textToSend?: string) => {
     const rawText = (textToSend || inputValue).trim();
     if (!rawText || isGenerating) return;
-    const isBtw = rawText.toLowerCase().startsWith("/btw ") || rawText.toLowerCase() === "/btw" || mode === "minimal";
-    const text = rawText.toLowerCase().startsWith("/btw ") ? rawText.slice(5).trim() : rawText;
+    const parsedPrompt = parseCompanionPrompt(rawText);
+    const isBtw = parsedPrompt.ephemeral;
+    const text = parsedPrompt.text;
     if (!text) return;
     lastPromptRef.current = text;
 
@@ -565,6 +576,7 @@ export const CompanionWindow: React.FC = () => {
     activeRequestIdRef.current = reqId;
     setMessages((prev) => [...prev, userMsg]);
     setInputValue("");
+    isGeneratingRef.current = true;
     setIsGenerating(true);
     setStreamingText("");
     setPillView("response");
@@ -652,6 +664,7 @@ export const CompanionWindow: React.FC = () => {
       }
     } finally {
       if (activeRequestIdRef.current === reqId) {
+        isGeneratingRef.current = false;
         setIsGenerating(false);
         setStreamingText("");
       }
@@ -662,6 +675,7 @@ export const CompanionWindow: React.FC = () => {
     if (!isGenerating) return;
     const partial = streamingText.trim();
     activeRequestIdRef.current += 1;
+    isGeneratingRef.current = false;
     setIsGenerating(false);
     setStreamingText("");
     setCompanionState("IDLE");
@@ -818,7 +832,7 @@ export const CompanionWindow: React.FC = () => {
             onMouseDown={handleOrbMouseDown}
             onClick={handleOrbClick}
             onDoubleClick={handleOrbDoubleClick}
-            title="SATURA • Drag to reposition • Double-click or Ctrl+Space for Chat"
+            title={`${characterFamily.toUpperCase()} • Drag to reposition • Double-click or Ctrl+Space for Chat`}
           >
             {renderActiveCharacter(104)}
           </div>
@@ -842,6 +856,8 @@ export const CompanionWindow: React.FC = () => {
                   <div
                     className="pill-response-text"
                     onClick={() => {
+                      const sel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+                      if (sel && sel.trim().length > 0) return;
                       if (!isGenerating) {
                         setPillView("input");
                         setTimeout(() => minimalInputRef.current?.focus(), 50);

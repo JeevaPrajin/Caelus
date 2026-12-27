@@ -475,6 +475,9 @@ export default function App() {
     if (found && found.companion && found.companion !== characterFamilyRef.current) {
       handleSelectFamily(found.companion);
     }
+    if (found?.mode === "project" && specialistRole !== "architect") {
+      handleSelectRole("architect");
+    }
     if (
       found?.mode === "project" &&
       found.workspaceRoot &&
