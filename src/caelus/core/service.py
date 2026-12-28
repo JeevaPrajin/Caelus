@@ -2369,6 +2369,9 @@ class CaelusCoreService:
                     elif isinstance(event, TurnCompleted):
                         self._emit_turn_telemetry(tt_btw, event, session_id=session_id, ephemeral=True)
                     yield event
+            except asyncio.CancelledError:
+                logger.info("Ephemeral turn cancelled: session=%s", session_id)
+                raise
             finally:
                 with self.telemetry._lock:
                     self.telemetry._active_turns.pop(tt_btw.turn_id, None)
@@ -2614,6 +2617,7 @@ class CaelusCoreService:
             )
 
             had_error = False
+            was_cancelled = False
             assistant_final_text = ""
             from caelus.agent.orchestrator import CancellationToken
             turn_cancel_token = CancellationToken()
@@ -2699,6 +2703,18 @@ class CaelusCoreService:
                     elif isinstance(event, TurnError):
                         had_error = True
                     yield event
+            except asyncio.CancelledError:
+                had_error = True
+                was_cancelled = True
+                if not turn_cancel_token.is_cancelled:
+                    turn_cancel_token.cancel("Turn cancelled")
+                if self.subagent_supervisor is not None and hasattr(self.subagent_supervisor, "cancel_children"):
+                    try:
+                        self.subagent_supervisor.cancel_children(session_id, reason="Turn cancelled")
+                    except Exception as cancel_err:
+                        logger.debug("Subagent cancel cascade failed: %s", cancel_err)
+                logger.info("Turn cancelled: session=%s", session_id)
+                raise
             except Exception:
                 had_error = True
                 raise
@@ -2707,11 +2723,15 @@ class CaelusCoreService:
                     self._session_cancel_tokens.pop(session_id, None)
                 with self.telemetry._lock:
                     self.telemetry._active_turns.pop(tt_main.turn_id, None)
-                if had_error:
-                    if history and history[-1] is user_msg:
-                        history.pop()
-                    if retrieved and self.retriever is not None and hasattr(self.retriever, "unmark_surfaced"):
-                        self.retriever.unmark_surfaced(session_id, retrieved)
+                if was_cancelled:
+                    for idx in range(len(history) - 1, -1, -1):
+                        if history[idx] is user_msg:
+                            del history[idx:]
+                            break
+                elif had_error and history and history[-1] is user_msg:
+                    history.pop()
+                if had_error and retrieved and self.retriever is not None and hasattr(self.retriever, "unmark_surfaced"):
+                    self.retriever.unmark_surfaced(session_id, retrieved)
 
             # Strip retrieved context envelope from persisted history so turns never stack envelopes
             if not had_error and retrieved:
@@ -2941,6 +2961,14 @@ class CaelusCoreService:
         if self.learnings_ledger is not None:
             self.learnings_ledger.memory_store = new_store
 
+    def _rebind_task_storage(self, new_storage: Optional[Any]) -> None:
+        """Rebinds all downstream TaskStorage consumers after a live backup restore."""
+        self.task_storage = new_storage
+        if self.proactive_engine is not None:
+            self.proactive_engine.task_storage = new_storage
+        if self.subagent_supervisor is not None:
+            self.subagent_supervisor.storage = new_storage
+
     def list_backups(self) -> List[Dict[str, Any]]:
         """Lists .cbak encrypted backups in data_dir/backups sorted newest first."""
         backup_dir = Path(self.cfg.data_dir) / "backups"
@@ -2996,7 +3024,7 @@ class CaelusCoreService:
         return await asyncio.to_thread(verify_backup, Path(backup_path), passphrase)
 
     async def backup_restore(self, backup_path: str, passphrase: str) -> Dict[str, Any]:
-        """Safely restores memory.db (+ optional tasks.db) with consolidator stop and live rebind."""
+        """Safely restores memory.db (+ optional tasks.db) with sync/worker pause and live rebind."""
         from caelus.memory.backup import restore_encrypted_backup
 
         if self.tombstone_ledger is None:
@@ -3013,6 +3041,21 @@ class CaelusCoreService:
 
         async with self._maintenance_lock:
             self._restoring = True
+            obs_sync = self.obsidian_sync
+            obs_was_watching = bool(
+                obs_sync is not None
+                and (getattr(obs_sync, "_observer", None) is not None or getattr(obs_sync, "_running", False))
+            )
+            obs_prev_mode = getattr(obs_sync, "sync_mode", None) if obs_sync is not None else None
+            obs_paused = False
+            proactive_was_running = bool(
+                self.proactive_engine is not None and getattr(self.proactive_engine, "is_running", False)
+            )
+            proactive_stopped = False
+            consolidator_stopped = False
+            restore_attempted = False
+            mem_rebind_ok = False
+            new_tasks: Optional[Any] = None
             try:
                 for _ in range(50):
                     if self._active_turns == 0 and not self._active_plan_tasks:
@@ -3021,39 +3064,101 @@ class CaelusCoreService:
                 if self._active_turns > 0 or self._active_plan_tasks:
                     raise RuntimeError("Cannot restore while turns or task plans are still active.")
 
+                if obs_sync is not None:
+                    obs_paused = True
+                    if hasattr(obs_sync, "sync_mode"):
+                        obs_sync.sync_mode = "paused"
+                    if hasattr(obs_sync, "stop"):
+                        stop_res = obs_sync.stop()
+                        if asyncio.iscoroutine(stop_res) or hasattr(stop_res, "__await__"):
+                            await stop_res
+                    sync_lock = getattr(obs_sync, "_sync_lock", None)
+                    if isinstance(sync_lock, asyncio.Lock):
+                        try:
+                            await asyncio.wait_for(sync_lock.acquire(), timeout=5.0)
+                        except asyncio.TimeoutError as exc:
+                            raise RuntimeError("Cannot restore while Obsidian sync is still running.") from exc
+                        else:
+                            sync_lock.release()
+
+                if proactive_was_running and hasattr(self.proactive_engine, "stop"):
+                    proactive_stopped = True
+                    await self.proactive_engine.stop()
+
                 if self.consolidator is not None and hasattr(self.consolidator, "stop"):
+                    consolidator_stopped = True
                     await self.consolidator.stop()
 
+                restore_attempted = True
                 if old_store is not None:
                     await asyncio.to_thread(old_store.close)
                 if self.task_storage is not None:
                     await asyncio.to_thread(self.task_storage.close)
                     self.task_storage = None
-                try:
-                    summary = await asyncio.to_thread(
-                        restore_encrypted_backup,
-                        Path(backup_path),
-                        passphrase,
-                        target_mem,
-                        self.tombstone_ledger,
-                        tasks_db,
-                    )
-                finally:
-                    new_store = SQLiteMemoryStore(
-                        restore_cfg,
-                        tombstone_ledger=self.tombstone_ledger,
-                    )
-                    self._rebind_memory_store(new_store)
-                    try:
-                        from caelus.tasks.storage import TaskStorage
-                        self.task_storage = TaskStorage(db_path=tasks_db)
-                    except Exception as exc:
-                        logger.warning("TaskStorage rebind failed after restore: %s", exc)
-                    if self.consolidator is not None and hasattr(self.consolidator, "start"):
-                        self.consolidator.start()
-                return summary
+
+                return await asyncio.to_thread(
+                    restore_encrypted_backup,
+                    Path(backup_path),
+                    passphrase,
+                    target_mem,
+                    self.tombstone_ledger,
+                    tasks_db,
+                )
             finally:
-                self._restoring = False
+                try:
+                    if restore_attempted:
+                        try:
+                            new_store = SQLiteMemoryStore(
+                                restore_cfg,
+                                tombstone_ledger=self.tombstone_ledger,
+                            )
+                            self._rebind_memory_store(new_store)
+                            mem_rebind_ok = True
+                        except Exception as exc:
+                            logger.critical("MemoryStore rebind failed after restore: %s", exc)
+                        try:
+                            from caelus.tasks.storage import TaskStorage
+                            new_tasks = TaskStorage(db_path=tasks_db)
+                            self._rebind_task_storage(new_tasks)
+                        except Exception as exc:
+                            logger.warning("TaskStorage rebind failed after restore: %s", exc)
+                            self._rebind_task_storage(None)
+                    else:
+                        mem_rebind_ok = True
+                        new_tasks = self.task_storage
+
+                    if obs_paused and obs_sync is not None and mem_rebind_ok:
+                        if obs_prev_mode is not None and hasattr(obs_sync, "sync_mode"):
+                            obs_sync.sync_mode = obs_prev_mode
+                        if obs_was_watching and hasattr(obs_sync, "start"):
+                            try:
+                                obs_sync.start()
+                            except Exception as exc:
+                                logger.warning("ObsidianSyncCoordinator restart failed after restore: %s", exc)
+
+                    if (
+                        proactive_stopped
+                        and new_tasks is not None
+                        and self.proactive_engine is not None
+                        and hasattr(self.proactive_engine, "start")
+                    ):
+                        try:
+                            self.proactive_engine.start()
+                        except Exception as exc:
+                            logger.warning("ProactiveEngine restart failed after restore: %s", exc)
+
+                    if (
+                        consolidator_stopped
+                        and mem_rebind_ok
+                        and self.consolidator is not None
+                        and hasattr(self.consolidator, "start")
+                    ):
+                        try:
+                            self.consolidator.start()
+                        except Exception as exc:
+                            logger.warning("Consolidator restart failed after restore: %s", exc)
+                finally:
+                    self._restoring = False
 
     def _ensure_task_storage(self) -> Any:
         """Returns active TaskStorage anchored to data_dir / tasks.db."""

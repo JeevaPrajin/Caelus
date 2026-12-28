@@ -121,6 +121,47 @@ def _dedupe_capped(items: List[str], cap: int) -> List[str]:
     return out[-cap:]
 
 
+def _scrub_strings_recursive(data: Any) -> Any:
+    """Recursively applies secret-pattern scrubbing to strings without mutating inputs."""
+    if isinstance(data, str):
+        return scrub_secrets_from_string(data)
+    if isinstance(data, dict):
+        return {k: _scrub_strings_recursive(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_scrub_strings_recursive(item) for item in data]
+    if isinstance(data, tuple):
+        return tuple(_scrub_strings_recursive(item) for item in data)
+    return data
+
+
+def _sanitize_tool_call_value(value: Any, tool_name: Optional[str]) -> Any:
+    """Returns a secret-scrubbed copy of tool-call arguments/extra metadata."""
+    if isinstance(value, str):
+        if not value.strip():
+            return value
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return scrub_secrets_from_string(value)
+        sanitized = _scrub_strings_recursive(sanitize_audit_arguments(parsed, tool_name=tool_name))
+        return json.dumps(sanitized, ensure_ascii=False)
+    if isinstance(value, (dict, list, tuple)):
+        return _scrub_strings_recursive(sanitize_audit_arguments(value, tool_name=tool_name))
+    return value if value is None else scrub_secrets_from_string(str(value))
+
+
+def _sanitize_tool_call_dump(tc: Any) -> Dict[str, Any]:
+    """Dumps a ToolCall with secret-scrubbed arguments and extra fields, preserving structure."""
+    dumped = tc.model_dump()
+    tool_name = dumped.get("name")
+    dumped["arguments"] = _sanitize_tool_call_value(dumped.get("arguments"), tool_name)
+    if dumped.get("extra_fields") is not None:
+        dumped["extra_fields"] = _sanitize_tool_call_value(dumped["extra_fields"], tool_name)
+    if dumped.get("function_extra_fields") is not None:
+        dumped["function_extra_fields"] = _sanitize_tool_call_value(dumped["function_extra_fields"], tool_name)
+    return dumped
+
+
 class ContextCompactor:
     """Non-destructive 3-stage context projection compactor preserving full raw history."""
 
@@ -229,7 +270,8 @@ class ContextCompactor:
             if msg.tool_calls:
                 for tc in msg.tool_calls:
                     tools.append(tc.name)
-                    files.extend(_SUMMARY_FILE_RE.findall(str(tc.arguments or "")))
+                    safe_tc_args = _sanitize_tool_call_value(tc.arguments or "", tc.name)
+                    files.extend(_SUMMARY_FILE_RE.findall(str(safe_tc_args)))
             if msg.role == Role.TOOL and msg.name:
                 tools.append(msg.name)
             if not msg.content:
@@ -375,14 +417,17 @@ class ContextCompactor:
             for p in pruned_messages:
                 raw_text = extract_text_from_content(p.content)
                 content_text = enforce_persisted_content_bounds(raw_text) if (raw_text and raw_text.strip()) else ""
+                sanitized_tool_calls: List[Dict[str, Any]] = []
                 if p.tool_calls:
                     tc_parts: List[str] = []
                     for tc in p.tool_calls:
-                        try:
-                            parsed_a = json.loads(tc.arguments) if isinstance(tc.arguments, str) and tc.arguments.strip() else {}
-                            safe_a = json.dumps(sanitize_audit_arguments(parsed_a, tool_name=tc.name))
-                        except Exception:
-                            safe_a = scrub_secrets_from_string(str(tc.arguments))
+                        dumped_tc = _sanitize_tool_call_dump(tc)
+                        sanitized_tool_calls.append(dumped_tc)
+                        safe_raw = dumped_tc.get("arguments")
+                        if isinstance(safe_raw, str):
+                            safe_a = safe_raw if safe_raw.strip() else "{}"
+                        else:
+                            safe_a = json.dumps(safe_raw if safe_raw is not None else {}, ensure_ascii=False)
                         tc_parts.append(f"{tc.name}({safe_a})")
                     tc_desc = " ".join(tc_parts)
                     if content_text:
@@ -396,8 +441,8 @@ class ContextCompactor:
                     ).hexdigest()[:16]
                     rec_id = f"hist-{digest}"
                     meta: Dict[str, Any] = {"role": p.role.value, "session_id": sess_key}
-                    if p.tool_calls:
-                        meta["tool_calls"] = [tc.model_dump() for tc in p.tool_calls]
+                    if sanitized_tool_calls:
+                        meta["tool_calls"] = sanitized_tool_calls
                     if p.tool_call_id:
                         meta["tool_call_id"] = p.tool_call_id
                     archive_records.append(
