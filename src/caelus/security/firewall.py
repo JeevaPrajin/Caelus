@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Optional, Set, Tuple
@@ -1045,10 +1047,6 @@ class PolicyAuthorizer:
                 raise
             except ValueError:
                 pass
-        if tool_name == "clipboard_read":
-            msg_low = self.session_user_messages.get(session_id, "").lower()
-            if any(kw in msg_low for kw in ("clipboard", "copied", "paste")):
-                c_tier = PermissionTier.TIER_1_READ_ONLY
         approval_id: Optional[str] = None
         decision = "ALLOW"
         if tool_name in _UIA_INPUT_TOOLS and desktop_mode in ("dry_run", "guide"):
@@ -2756,6 +2754,136 @@ class ExecutionFirewall:
             pass
         return "Unknown"
 
+    @staticmethod
+    def _norm_app_path(path: Path | str, resolve: bool) -> str:
+        raw = os.path.realpath(str(path)) if resolve else os.path.abspath(str(path))
+        norm = os.path.normcase(os.path.normpath(raw))
+        if norm.startswith("\\\\?\\unc\\"):
+            return "\\\\" + norm[8:]
+        if norm.startswith("\\\\?\\"):
+            return norm[4:]
+        return norm
+
+    @staticmethod
+    def _is_path_within_any(path_norm: str, roots: Tuple[str, ...]) -> bool:
+        for root in roots:
+            try:
+                if os.path.commonpath([path_norm, root]) == root:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    @classmethod
+    def _trusted_app_dir_tiers(cls) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        sys_raw = []
+        for env_var in ("SystemRoot", "WINDIR"):
+            root = os.environ.get(env_var)
+            if root:
+                base = Path(root)
+                sys_raw.extend((base / "System32", base / "SysWOW64", base))
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+            val = os.environ.get(env_var)
+            if val:
+                sys_raw.append(Path(val))
+
+        user_raw = []
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            user_raw.append(Path(local_app) / "Programs")
+
+        def _expand(items) -> Tuple[str, ...]:
+            seen: Set[str] = set()
+            ordered = []
+            for item in items:
+                for do_resolve in (False, True):
+                    norm = cls._norm_app_path(item, resolve=do_resolve)
+                    if norm and norm not in seen:
+                        seen.add(norm)
+                        ordered.append(norm)
+            return tuple(ordered)
+
+        return _expand(sys_raw), _expand(user_raw)
+
+    @classmethod
+    def _excluded_app_roots(
+        cls,
+        workspace_root: Optional[Path],
+        path_guard: Optional[WindowsPathGuard],
+        system_dirs: Tuple[str, ...],
+    ) -> Tuple[str, ...]:
+        raw_roots = []
+        if workspace_root is not None:
+            raw_roots.append(workspace_root)
+        if path_guard is not None:
+            for r in getattr(path_guard, "allowed_roots", ()) or ():
+                raw_roots.append(r)
+        raw_roots.append(tempfile.gettempdir())
+        for env_var in ("TEMP", "TMP"):
+            val = os.environ.get(env_var)
+            if val:
+                raw_roots.append(val)
+        cwd = os.getcwd()
+        cwd_lex = cls._norm_app_path(cwd, resolve=False)
+        cwd_real = cls._norm_app_path(cwd, resolve=True)
+        if not (cls._is_path_within_any(cwd_lex, system_dirs) and cls._is_path_within_any(cwd_real, system_dirs)):
+            raw_roots.append(cwd)
+
+        seen: Set[str] = set()
+        ordered = []
+        for root in raw_roots:
+            for do_resolve in (False, True):
+                norm = cls._norm_app_path(root, resolve=do_resolve)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    ordered.append(norm)
+        return tuple(ordered)
+
+    @staticmethod
+    def _has_reparse_point_component(path: Path) -> bool:
+        cur = Path(os.path.abspath(str(path)))
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for _ in range(128):
+            try:
+                if os.path.islink(cur):
+                    return True
+                st = os.lstat(cur)
+                if sys.platform == "win32" and (getattr(st, "st_file_attributes", 0) & reparse_flag):
+                    return True
+            except OSError:
+                return True
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        return False
+
+    @classmethod
+    def _validate_app_executable_safety(
+        cls,
+        exe_path: Path,
+        workspace_root: Optional[Path] = None,
+        path_guard: Optional[WindowsPathGuard] = None,
+    ) -> Path:
+        system_dirs, user_dirs = cls._trusted_app_dir_tiers()
+        all_trusted_dirs = system_dirs + user_dirs
+        excluded_roots = cls._excluded_app_roots(workspace_root, path_guard, system_dirs)
+
+        lex_path = cls._norm_app_path(exe_path, resolve=False)
+        real_path = cls._norm_app_path(exe_path, resolve=True)
+
+        if cls._is_path_within_any(lex_path, excluded_roots) or cls._is_path_within_any(real_path, excluded_roots):
+            raise PermissionDeniedError(
+                f"Executable '{exe_path}' resolves inside an excluded directory (workspace, temp, or CWD)."
+            )
+
+        if cls._has_reparse_point_component(exe_path) and not cls._is_path_within_any(real_path, all_trusted_dirs):
+            raise PermissionDeniedError(
+                f"Executable '{exe_path}' traverses a symlink/reparse point outside trusted directories."
+            )
+
+        return exe_path.resolve()
+
     @classmethod
     def _resolve_application_executable(
         cls,
@@ -2784,7 +2912,11 @@ class ExecutionFirewall:
 
         if is_allowlisted:
             exe_name, title_hints = cls._APP_ALLOWLIST[norm]
-            exe_path = cls._find_installed_exe(exe_name)
+            exe_path = cls._find_installed_exe(
+                exe_name,
+                workspace_root=workspace_root,
+                path_guard=path_guard,
+            )
         else:
             # Resolve from App Paths registry or Start Menu shortcuts
             exe_path = cls._resolve_from_app_paths(norm) or cls._resolve_from_start_menu(norm)
@@ -2798,9 +2930,19 @@ class ExecutionFirewall:
                 f"Error: Application '{raw}' is not in the allowlist and could not be found in Start Menu or App Paths."
             )
 
-        resolved = exe_path.resolve()
         if path_guard is not None and ".." in str(exe_path):
             raise PermissionDeniedError(f"Path traversal not permitted for '{exe_path}'.")
+
+        # Validate lexical/resolved exclusions and reparse points BEFORE widening WindowsProcessGuard
+        resolved = cls._validate_app_executable_safety(
+            exe_path,
+            workspace_root=workspace_root,
+            path_guard=path_guard,
+        )
+        if not resolved.is_file():
+            raise ValueError(
+                f"Error: Application '{raw}' resolved target '{resolved}' is not a regular file."
+            )
 
         # Validate executable via WindowsProcessGuard (blocks temp/workspace substitution)
         proc_guard = WindowsProcessGuard(
@@ -2820,22 +2962,71 @@ class ExecutionFirewall:
         return validated, title_hints, is_allowlisted
 
     @staticmethod
-    def _find_installed_exe(exe_name: str) -> Optional[Path]:
-        import shutil
-        found = shutil.which(exe_name)
-        if found:
-            return Path(found)
-        candidates = [
-            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / exe_name,
-            Path(os.environ.get("SystemRoot", r"C:\Windows")) / exe_name,
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / exe_name,
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / exe_name,
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Microsoft VS Code" / exe_name,
+    def _find_installed_exe(
+        exe_name: str,
+        workspace_root: Optional[Path] = None,
+        path_guard: Optional[WindowsPathGuard] = None,
+    ) -> Optional[Path]:
+        if not exe_name or ".." in exe_name or os.sep in exe_name or (os.altsep and os.altsep in exe_name):
+            return None
+
+        system_dirs, user_dirs = ExecutionFirewall._trusted_app_dir_tiers()
+        excluded_roots = ExecutionFirewall._excluded_app_roots(workspace_root, path_guard, system_dirs)
+
+        def _safe_if_valid(cand: Path) -> Optional[Path]:
+            try:
+                if not cand.is_file():
+                    return None
+                return ExecutionFirewall._validate_app_executable_safety(
+                    cand,
+                    workspace_root=workspace_root,
+                    path_guard=path_guard,
+                )
+            except (PermissionDeniedError, OSError):
+                return None
+
+        sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+        prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        prog_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        system_candidates = [
+            sys_root / "System32" / exe_name,
+            sys_root / "SysWOW64" / exe_name,
+            sys_root / exe_name,
+            prog_files / "Google" / "Chrome" / "Application" / exe_name,
+            prog_files_x86 / "Microsoft" / "Edge" / "Application" / exe_name,
+            prog_files / "Microsoft" / "Edge" / "Application" / exe_name,
         ]
-        for c in candidates:
-            if str(c) and c.is_file():
-                return c
-        return ExecutionFirewall._resolve_from_app_paths(exe_name)
+        for c in system_candidates:
+            valid = _safe_if_valid(c)
+            if valid is not None:
+                return valid
+
+        raw_path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()]
+        for allowed_tier in (system_dirs, user_dirs):
+            if allowed_tier is user_dirs:
+                local_app = os.environ.get("LOCALAPPDATA", "")
+                if local_app:
+                    vscode_cand = Path(local_app) / "Programs" / "Microsoft VS Code" / exe_name
+                    valid = _safe_if_valid(vscode_cand)
+                    if valid is not None:
+                        return valid
+            for entry in raw_path_entries:
+                dir_lex = ExecutionFirewall._norm_app_path(entry, resolve=False)
+                dir_real = ExecutionFirewall._norm_app_path(entry, resolve=True)
+                if (
+                    ExecutionFirewall._is_path_within_any(dir_lex, excluded_roots)
+                    or ExecutionFirewall._is_path_within_any(dir_real, excluded_roots)
+                    or not ExecutionFirewall._is_path_within_any(dir_real, allowed_tier)
+                ):
+                    continue
+                valid = _safe_if_valid(Path(entry) / exe_name)
+                if valid is not None:
+                    return valid
+
+        app_path = ExecutionFirewall._resolve_from_app_paths(exe_name)
+        if app_path is not None:
+            return _safe_if_valid(app_path)
+        return None
 
     @staticmethod
     def _resolve_from_app_paths(name_or_exe: str) -> Optional[Path]:
