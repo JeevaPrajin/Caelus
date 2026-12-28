@@ -162,10 +162,10 @@ def test_tts_providers_validation_guards(tmp_path: Path) -> None:
 
 def test_mcp_presets_env_and_workspace_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not allowed"):
-        build_mcp_server_entry("playwright", env_overrides={"NODE_OPTIONS": "--inspect"})
+        build_mcp_server_entry("playwright", env_overrides={"NODE_OPTIONS": "--inspect"}, allow_disabled=True)
     with pytest.raises(ValueError, match="workspace_root"):
-        build_mcp_server_entry("filesystem", workspace_root=tmp_path.anchor)
-    entry = build_mcp_server_entry("filesystem", workspace_root=tmp_path)
+        build_mcp_server_entry("filesystem", workspace_root=tmp_path.anchor, allow_disabled=True)
+    entry = build_mcp_server_entry("filesystem", workspace_root=tmp_path, allow_disabled=True)
     assert entry["args"][-1] == str(tmp_path.resolve())
 
 

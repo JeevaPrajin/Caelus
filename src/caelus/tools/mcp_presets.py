@@ -6,6 +6,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from caelus.security.path_guard import PROTECTED_DIRECTORY_NAMES
+
+_UNC_OR_DEVICE_PREFIXES = ("\\\\", "//", "\\/", "/\\")
+
 
 @dataclass
 class McpServerPreset:
@@ -19,6 +23,7 @@ class McpServerPreset:
     required_env: list[str]
     category: str
     requires_workspace: bool = False
+    enabled: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -34,6 +39,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         required_env=[],
         category="browser",
         requires_workspace=False,
+        enabled=False,
     ),
     "filesystem": McpServerPreset(
         preset_id="filesystem",
@@ -44,6 +50,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         required_env=[],
         category="files",
         requires_workspace=True,
+        enabled=False,
     ),
     "github": McpServerPreset(
         preset_id="github",
@@ -54,6 +61,7 @@ MCP_PRESETS: Dict[str, McpServerPreset] = {
         required_env=["GITHUB_PERSONAL_ACCESS_TOKEN"],
         category="developer",
         requires_workspace=False,
+        enabled=False,
     ),
 }
 
@@ -68,12 +76,17 @@ def _clone_preset(preset: McpServerPreset) -> McpServerPreset:
         required_env=list(preset.required_env),
         category=preset.category,
         requires_workspace=preset.requires_workspace,
+        enabled=preset.enabled,
     )
 
 
-def list_mcp_presets() -> List[McpServerPreset]:
-    """Returns copies of all built-in MCP server presets in catalog order."""
-    return [_clone_preset(preset) for preset in MCP_PRESETS.values()]
+def list_mcp_presets(include_disabled: bool = False) -> List[McpServerPreset]:
+    """Returns copies of enabled built-in MCP presets (or all presets if include_disabled=True)."""
+    return [
+        _clone_preset(preset)
+        for preset in MCP_PRESETS.values()
+        if include_disabled or preset.enabled
+    ]
 
 
 def get_mcp_preset(preset_id: str) -> McpServerPreset:
@@ -84,28 +97,59 @@ def get_mcp_preset(preset_id: str) -> McpServerPreset:
     return _clone_preset(MCP_PRESETS[key])
 
 
+def _is_unc_or_device_path(raw: str) -> bool:
+    return raw.startswith(_UNC_OR_DEVICE_PREFIXES)
+
+
+def _validate_workspace_root(workspace_root: str | Path | None, preset_id: str) -> str:
+    """Validates filesystem MCP workspace_root before substituting it into command args."""
+    ws_str = str(workspace_root).strip() if workspace_root is not None else ""
+    if not ws_str:
+        raise ValueError(f"MCP preset '{preset_id}' requires 'workspace_root'.")
+    if ws_str.startswith("-"):
+        raise ValueError(f"workspace_root must not start with '-': '{ws_str}'.")
+    if _is_unc_or_device_path(ws_str):
+        raise ValueError(f"workspace_root cannot use UNC or device path prefix: '{ws_str}'.")
+    try:
+        resolved_ws = Path(ws_str).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Invalid workspace_root '{ws_str}': {exc}") from exc
+    resolved_str = str(resolved_ws)
+    if resolved_str.startswith("-"):
+        raise ValueError(f"workspace_root must not start with '-': '{resolved_str}'.")
+    if _is_unc_or_device_path(resolved_str):
+        raise ValueError(f"workspace_root cannot resolve to a UNC or device path: '{resolved_str}'.")
+    if not resolved_ws.is_dir():
+        raise ValueError(f"workspace_root must be an existing directory: '{resolved_ws}'.")
+    if resolved_ws == resolved_ws.parent:
+        raise ValueError(f"workspace_root cannot be a filesystem root: '{resolved_ws}'.")
+    for part in resolved_ws.parts:
+        if part.lower() in PROTECTED_DIRECTORY_NAMES:
+            raise ValueError(
+                f"workspace_root cannot target or reside inside protected directory '{part}': '{resolved_ws}'."
+            )
+    return resolved_str
+
+
 def build_mcp_server_entry(
     preset_id: str,
     workspace_root: str | Path | None = None,
     env_overrides: Optional[Dict[str, str]] = None,
+    allow_disabled: bool = False,
 ) -> Dict[str, Any]:
     """Builds a JSON-serializable MCP server config entry with missing-env diagnostics."""
     preset = get_mcp_preset(preset_id)
-    ws_str = str(workspace_root).strip() if workspace_root is not None else ""
-    if preset.requires_workspace:
-        if not ws_str:
-            raise ValueError(f"MCP preset '{preset.preset_id}' requires 'workspace_root'.")
-        try:
-            resolved_ws = Path(ws_str).resolve(strict=True)
-        except OSError as exc:
-            raise ValueError(f"Invalid workspace_root '{ws_str}': {exc}") from exc
-        if not resolved_ws.is_dir():
-            raise ValueError(f"workspace_root must be an existing directory: '{resolved_ws}'.")
-        if resolved_ws == resolved_ws.parent:
-            raise ValueError(f"workspace_root cannot be a filesystem root: '{resolved_ws}'.")
-        ws_str = str(resolved_ws)
-        if ws_str.startswith("-"):
-            raise ValueError(f"workspace_root must not start with '-': '{ws_str}'.")
+    if not preset.enabled and not allow_disabled:
+        label = "1-click npx MCP preset" if preset.command == "npx" else "MCP preset"
+        raise ValueError(
+            f"{label} '{preset.preset_id}' is paused for v2.0.0 "
+            "pending v2.0.1 MCP transport rework; manual/custom MCP servers remain supported."
+        )
+    ws_str = (
+        _validate_workspace_root(workspace_root, preset.preset_id)
+        if preset.requires_workspace
+        else ""
+    )
 
     args = [
         arg.replace("{workspace_root}", ws_str) if preset.requires_workspace else arg
