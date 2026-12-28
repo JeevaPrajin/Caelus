@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, asdict
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -31,6 +32,7 @@ from caelus.security.process_guard import CREATE_SUSPENDED, WindowsProcessGuard
 from caelus.types import JobProfile
 
 logger = logging.getLogger(__name__)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _INTERNAL_BRACKET_TAG_RE = re.compile(
     r"\[(?:[a-z][a-z0-9]*_[a-z0-9_]+|system|assistant|user|inferred|observed|retrieved|cached|unverified|tool_call|tool_result|source:[^\]]*|memory_ref[^\]]*)\]",
@@ -684,7 +686,9 @@ class TextToSpeech(TextToSpeechEngine):
         cmd.append("--output-raw")
 
         job_handle = self._ensure_job_object()
-        creationflags = CREATE_SUSPENDED if (sys.platform == "win32" and job_handle) else 0
+        creationflags = (
+            (_CREATE_NO_WINDOW | (CREATE_SUSPENDED if job_handle else 0)) if sys.platform == "win32" else 0
+        )
 
         process: Optional[asyncio.subprocess.Process] = None
         try:
@@ -775,7 +779,9 @@ class TextToSpeech(TextToSpeechEngine):
             return b""
 
         job_handle = self._ensure_job_object()
-        creationflags = CREATE_SUSPENDED if (sys.platform == "win32" and job_handle) else 0
+        creationflags = (
+            (_CREATE_NO_WINDOW | (CREATE_SUSPENDED if job_handle else 0)) if sys.platform == "win32" else 0
+        )
 
         process: Optional[asyncio.subprocess.Process] = None
         try:

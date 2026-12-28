@@ -57,6 +57,9 @@ _MAX_SESSION_SNAPSHOTS = 64
 _MAX_BG_EXTRACT_TASKS = 16
 _VALID_TTS_PROVIDERS: Tuple[str, ...] = ("builtin", "piper", "cosyvoice")
 _LOOPBACK_TTS_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_PTT_STOP_GRACE_SEC = 2.0
+_VOICE_STOP_CANCEL_TIMEOUT_SEC = 3.0
 
 
 def _normalize_tts_provider(raw: Any) -> str:
@@ -309,7 +312,14 @@ def get_user_sid() -> str:
 
     # Subprocess fallback
     try:
-        out = subprocess.check_output(["whoami", "/user"], text=True, stderr=subprocess.DEVNULL)
+        run_kwargs: Dict[str, Any] = {
+            "text": True,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = _CREATE_NO_WINDOW
+        out = subprocess.check_output(["whoami", "/user"], **run_kwargs)
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[-1].startswith("S-1-5-"):
@@ -442,17 +452,22 @@ class _ScopedGatewayProxy:
 
 
 def _resolve_repo_git_commit() -> str:
-    """Returns the short git commit hash of the CAELUS repository."""
-    import subprocess
+    """Returns the short git commit hash of the CAELUS repository, or package version when frozen."""
+    if getattr(sys, "frozen", False):
+        from caelus import __version__
+        return f"v{__version__}"
     try:
         repo_root = Path(__file__).resolve().parents[3]
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(repo_root),
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.5,
-        ).strip()
+        run_kwargs: Dict[str, Any] = {
+            "cwd": str(repo_root),
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "timeout": 1.5,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = _CREATE_NO_WINDOW
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], **run_kwargs).strip()
         return out or "unknown"
     except Exception:
         return "unknown"
@@ -1818,6 +1833,7 @@ class CaelusCoreService:
                 pass
         self._model_warmup_task = None
         self._ptt_task = None
+        self._ptt_session_id = None
         if hasattr(self, "_active_plan_tasks"):
             self._active_plan_tasks.clear()
         await self._cancel_bg_extract_tasks()
@@ -3374,7 +3390,11 @@ class CaelusCoreService:
         if q:
             records = await self.memory_store.search_lexical(q, limit=lim)
         else:
-            records = await self.memory_store.async_list_recent_memories(category=category, limit=lim)
+            list_fn = self.memory_store.async_list_recent_memories
+            list_kwargs: Dict[str, Any] = {"category": category, "limit": lim}
+            if category is None and _callable_accepts_kwarg(list_fn, "exclude_categories"):
+                list_kwargs["exclude_categories"] = ["conversation_history"]
+            records = await list_fn(**list_kwargs)
         out: List[Dict[str, Any]] = []
         for r in records:
             out.append({
@@ -4161,11 +4181,48 @@ class CaelusCoreService:
 
         return await asyncio.to_thread(_capture)
 
+    def _on_ptt_task_done(self, task: asyncio.Task[Any]) -> None:
+        """Logs unexpected failures and clears stale `_ptt_task` state after background completion."""
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Background PTT task failed: %s", exc, exc_info=exc)
+
+    async def _cancel_ptt_task(self, reason: str, timeout: float = _VOICE_STOP_CANCEL_TIMEOUT_SEC) -> None:
+        """Cancels any active voice turn token and awaits `_ptt_task` teardown within `timeout`."""
+        sid = getattr(self, "_ptt_session_id", None)
+        if sid:
+            self.cancel_active_turn(sid, reason=reason)
+        task = getattr(self, "_ptt_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=timeout)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception as exc:
+                logger.debug("PTT task cancel await error: %s", exc)
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+
     async def voice_ptt_start(self, session_id: str = "voice-ptt") -> Dict[str, Any]:
-        """Begins a Push-to-Talk voice capture / turn."""
+        """Begins a Push-to-Talk voice capture / turn, cancelling any prior in-flight PTT turn."""
         if getattr(self, "_ptt_active", False):
             return {"status": "already_active"}
+        prev_task = getattr(self, "_ptt_task", None)
+        if prev_task is not None and not prev_task.done():
+            await self._cancel_ptt_task(reason="Interrupted by new voice PTT turn")
+            if getattr(self, "_ptt_active", False):
+                return {"status": "already_active"}
         self._ptt_active = True
+        self._ptt_session_id = (
+            f"voice-ptt:{self.active_companion_id}" if session_id == "voice-ptt" else session_id
+        )
         vp = self._ensure_voice_pipeline()
         vp._interrupted = False
         try:
@@ -4173,11 +4230,13 @@ class CaelusCoreService:
         except Exception:
             pass
         self._emit_event("voice_state", {"state": "listening", "session_id": session_id})
-        self._ptt_task = asyncio.create_task(self._run_ptt_capture(session_id))
+        task = asyncio.create_task(self._run_ptt_capture(session_id))
+        self._ptt_task = task
+        task.add_done_callback(self._on_ptt_task_done)
         return {"status": "listening", "session_id": session_id}
 
     async def voice_ptt_stop(self) -> Dict[str, Any]:
-        """Ends active Push-to-Talk capture / stops active voice playback."""
+        """Ends active Push-to-Talk capture without cancelling an in-flight voice turn."""
         self._ptt_active = False
         vp = getattr(self, "_voice_pipeline", None)
         task = getattr(self, "_ptt_task", None)
@@ -4188,25 +4247,20 @@ class CaelusCoreService:
                     capture.stop_and_flush()
                 except Exception as exc:
                     logger.debug("voice_ptt_stop capture flush error: %s", exc)
-        timed_out = False
         if task is not None and not task.done():
+            done, _ = await asyncio.wait({task}, timeout=_PTT_STOP_GRACE_SEC)
+            if not done:
+                return {"status": "processing"}
             try:
-                await asyncio.wait_for(task, timeout=15.0)
-            except asyncio.TimeoutError:
-                timed_out = True
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    logger.debug("voice_ptt_stop task cancel await error: %s", exc)
+                task.result()
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
                 logger.debug("voice_ptt_stop task await error: %s", exc)
-        self._ptt_task = None
-        if vp is not None and (task is None or timed_out):
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+        if vp is not None and task is None:
             try:
                 res = vp.interrupt()
                 if asyncio.iscoroutine(res):
@@ -4270,8 +4324,32 @@ class CaelusCoreService:
         return {"transcript": transcript or "", "session_id": session_id}
 
     async def voice_stop(self) -> Dict[str, Any]:
-        """Interrupts any active voice synthesis or playback immediately."""
-        return await self.voice_ptt_stop()
+        """Interrupts any active voice capture, LLM turn, synthesis, or playback immediately."""
+        self._ptt_active = False
+        vp = getattr(self, "_voice_pipeline", None)
+        if vp is not None:
+            capture = getattr(vp, "capture", None)
+            if capture is not None and hasattr(capture, "stop_and_flush"):
+                try:
+                    capture.stop_and_flush()
+                except Exception as exc:
+                    logger.debug("voice_stop capture flush error: %s", exc)
+            try:
+                res = vp.interrupt()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.debug("voice_stop interrupt error: %s", exc)
+            if hasattr(vp, "stop_playback"):
+                try:
+                    await vp.stop_playback()
+                except Exception as exc:
+                    logger.debug("voice_stop playback halt error: %s", exc)
+        if not getattr(self, "_ptt_session_id", None):
+            self.cancel_active_turn(f"voice-ptt:{self.active_companion_id}", reason="Voice stopped by user")
+        await self._cancel_ptt_task(reason="Voice stopped by user")
+        self._emit_event("voice_state", {"state": "idle"})
+        return {"status": "idle"}
 
     def export_diagnostics(self, output_path: Optional[str] = None) -> Dict[str, Any]:
         """Creates a secret-scrubbed diagnostics zip bundle (logs, health, security, manifest)."""
