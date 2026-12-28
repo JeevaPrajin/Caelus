@@ -148,6 +148,8 @@ export const CompanionWindow: React.FC = () => {
   const armedApprovalIdRef = useRef<string | null>(null);
   const characterFamilyRef = useRef<CharacterFamily>(characterFamily);
   characterFamilyRef.current = characterFamily;
+  const companionStateRef = useRef<CompanionVisualState>(companionState);
+  companionStateRef.current = companionState;
 
   // Anti-clickjacking 500ms arm delay for inline orb approval buttons (re-arms on each head ID)
   useEffect(() => {
@@ -273,30 +275,50 @@ export const CompanionWindow: React.FC = () => {
           });
           await reg("caelus://ptt-triggered", () => {
             markActivity();
+            companionStateRef.current = "LISTENING";
             setCompanionState("LISTENING");
           });
           await reg("caelus://ptt-released", () => {
             markActivity();
-            setCompanionState((prev) => (prev === "LISTENING" ? "IDLE" : prev));
+            if (companionStateRef.current === "LISTENING") {
+              companionStateRef.current = "THINKING";
+              setCompanionState("THINKING");
+              setLiveStatusText("Transcribing voice...");
+              setSpeechBubbleText((bubble) => (bubble === "Listening..." ? "Transcribing..." : bubble));
+            }
           });
           await reg<{ state?: string; level?: number; transcript?: string; error?: string; stage?: string }>("caelus://voice-state", (event) => {
             const p = event.payload || {};
             const vs = p.state;
             if (vs === "listening") {
+              companionStateRef.current = "LISTENING";
               setCompanionState("LISTENING");
             } else if (vs === "transcribing") {
+              companionStateRef.current = "THINKING";
               setCompanionState("THINKING");
               setSpeechBubbleText("Transcribing speech...");
             } else if (vs === "thinking") {
+              companionStateRef.current = "THINKING";
               setCompanionState("THINKING");
               if (p.transcript) setSpeechBubbleText(`Voice: "${p.transcript}"`);
             } else if (vs === "speaking") {
+              companionStateRef.current = "AUDIO_SPEAKING";
               setCompanionState("AUDIO_SPEAKING");
             } else if (vs === "error") {
+              companionStateRef.current = "ERROR";
               setCompanionState("ERROR");
+              setLiveStatusText("");
               setSpeechBubbleText(`Voice error${p.stage ? ` (${p.stage})` : ""}: ${p.error || "failed"}`);
             } else if (vs === "idle") {
-              setCompanionState((prev) => (prev === "LISTENING" || prev === "AUDIO_SPEAKING" || prev === "THINKING" ? "IDLE" : prev));
+              if (
+                companionStateRef.current === "LISTENING" ||
+                companionStateRef.current === "AUDIO_SPEAKING" ||
+                companionStateRef.current === "THINKING"
+              ) {
+                companionStateRef.current = "IDLE";
+                setCompanionState("IDLE");
+                setLiveStatusText("");
+              }
             }
           });
           await reg<{ transcript?: string; text?: string; session_id?: string; auto_sent?: boolean } | string>(
@@ -407,6 +429,7 @@ export const CompanionWindow: React.FC = () => {
             setArmedApprovalId(null);
             setApprovalBusy(false);
             setLiveStatusText("");
+            companionStateRef.current = "IDLE";
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency abort triggered (Ctrl+Alt+Esc).");
           });

@@ -416,6 +416,17 @@ async fn update_desktop_control(
     Ok(res)
 }
 
+fn should_focus_dashboard_for_approval(
+    approval_payload: &serde_json::Value,
+    companion_visible: bool,
+) -> bool {
+    let requires_double_confirmation = approval_payload
+        .get("requires_double_confirmation")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    requires_double_confirmation || !companion_visible
+}
+
 fn open_or_focus_main_dashboard(app: &AppHandle) -> Result<(), String> {
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.unminimize();
@@ -2865,7 +2876,13 @@ pub fn run() {
                                 let app_ui = app_handle_push.clone();
                                 let json_ui = json_val.clone();
                                 let _ = app_handle_push.run_on_main_thread(move || {
-                                    let _ = open_or_focus_main_dashboard(&app_ui);
+                                    let companion_vis = app_ui
+                                        .get_webview_window("companion")
+                                        .and_then(|w| w.is_visible().ok())
+                                        .unwrap_or(false);
+                                    if should_focus_dashboard_for_approval(&json_ui, companion_vis) {
+                                        let _ = open_or_focus_main_dashboard(&app_ui);
+                                    }
                                     let tname = json_ui.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
                                     if matches!(tname, "uia_click_element" | "uia_type_field" | "uia_click_mark") {
                                         if let Some(args) = json_ui.get("arguments") {
@@ -3358,5 +3375,19 @@ mod daemon_discovery_tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn test_should_focus_dashboard_for_approval() {
+        let tier3 = serde_json::json!({ "requires_double_confirmation": true });
+        let tier2 = serde_json::json!({ "requires_double_confirmation": false });
+        let missing = serde_json::json!({});
+
+        assert!(should_focus_dashboard_for_approval(&tier3, true));
+        assert!(should_focus_dashboard_for_approval(&tier3, false));
+        assert!(!should_focus_dashboard_for_approval(&tier2, true));
+        assert!(should_focus_dashboard_for_approval(&tier2, false));
+        assert!(!should_focus_dashboard_for_approval(&missing, true));
+        assert!(should_focus_dashboard_for_approval(&missing, false));
     }
 }
