@@ -9,7 +9,7 @@ interface SpeechBubbleProps {
 
 export const SpeechBubble: React.FC<SpeechBubbleProps> = ({
   text,
-  author = "CAELUS CORE",
+  author = "Caelus Core",
   onDismiss,
 }) => {
   return (

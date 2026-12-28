@@ -79,7 +79,7 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right Cell: Quiet Ready Indicator + Surface Toggles */}
       <div className="ribbon-cell header-right">
-        <span className={`local-core-tag font-mono ${daemonConnected ? "online" : "offline"}`} title={`Privacy mode: ${gatewayPolicy}`}>
+        <span className={`local-core-tag ${daemonConnected ? "online" : "offline"}`} title={`Privacy mode: ${gatewayPolicy}`}>
           ● {daemonConnected ? "Ready" : "Offline"}
         </span>
 
@@ -115,7 +115,6 @@ export const Header: React.FC<HeaderProps> = ({
     </header>
     {quarantineMode && (
       <div
-        className="font-mono"
         style={{
           display: "flex",
           alignItems: "center",
@@ -125,11 +124,12 @@ export const Header: React.FC<HeaderProps> = ({
           background: "rgba(239, 68, 68, 0.14)",
           borderBottom: "1px solid rgba(239, 68, 68, 0.45)",
           color: "#fca5a5",
-          fontSize: "11px",
+          fontFamily: "var(--font-ui)",
+          fontSize: "var(--text-xs)",
         }}
       >
         <span>
-          QUARANTINE MODE ACTIVE — Memory retrieval &amp; persistence paused.
+          Quarantine mode active — Memory retrieval &amp; persistence paused.
           {quarantineReason ? ` (${quarantineReason})` : ""}
           {quarantineError ? ` · Error: ${quarantineError}` : ""}
         </span>

@@ -55,3 +55,21 @@ test("preserves ordered list start numbering across separated blocks", () => {
     [1, 2, 3],
   );
 });
+
+test("parses GFM tables with alignment and body rows", () => {
+  const md = [
+    "| Name | Role | Score |",
+    "| :--- | :---: | ---: |",
+    "| Satura | Companion | 98 |",
+    "| Architect | Engineering | 95 |",
+  ].join("\n");
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, "table");
+  assert.deepEqual(blocks[0].headers, ["Name", "Role", "Score"]);
+  assert.deepEqual(blocks[0].aligns, ["left", "center", "right"]);
+  assert.deepEqual(blocks[0].rows, [
+    ["Satura", "Companion", "98"],
+    ["Architect", "Engineering", "95"],
+  ]);
+});

@@ -1495,9 +1495,9 @@ export default function App() {
               }}
             >
               <div>
-                <strong style={{ fontSize: "13px" }}>{proactiveToast.title}</strong>
+                <strong style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", fontWeight: 500 }}>{proactiveToast.title}</strong>
                 {proactiveToast.body && (
-                  <span style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginLeft: "8px" }}>
+                  <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: "8px" }}>
                     {proactiveToast.body}
                   </span>
                 )}
@@ -1506,7 +1506,7 @@ export default function App() {
                 <button
                   type="button"
                   className="noir-btn-primary"
-                  style={{ padding: "5px 12px", fontSize: "12px" }}
+                  style={{ padding: "5px 12px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}
                   onClick={() => {
                     setProactiveToast(null);
                     setUnreadAlerts(0);
@@ -1518,7 +1518,7 @@ export default function App() {
                 <button
                   type="button"
                   className="noir-btn-secondary"
-                  style={{ padding: "5px 10px", fontSize: "12px" }}
+                  style={{ padding: "5px 10px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}
                   onClick={() => setProactiveToast(null)}
                 >
                   Dismiss

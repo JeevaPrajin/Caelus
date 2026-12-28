@@ -467,7 +467,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <div className="onboarding-shell card-cockpit" style={{ maxWidth: "520px", textAlign: "center", padding: "36px" }}>
           <h2 className="page-title" style={{ marginBottom: "10px" }}>Starting CAELUS Core Engine</h2>
           <p className="page-subtitle">Initializing local memory, security ledger, and voice subsystems...</p>
-          <div className="font-mono" style={{ marginTop: "20px", fontSize: "12px", color: "#22d3ee" }}>
+          <div style={{ marginTop: "20px", fontSize: "var(--text-xs)", color: "#22d3ee" }}>
             Waiting for daemon Named Pipe handshake...
           </div>
         </div>
@@ -601,7 +601,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     <div className="control-sub" style={{ marginBottom: "10px" }}>
                       Detected Hardware: <strong>{hwProfile.ram_total_gb} GB RAM</strong>
                       {hwProfile.gpu_name ? ` · ${hwProfile.gpu_name} (${hwProfile.vram_total_gb} GB VRAM)` : " · CPU"}
-                      {" — "}Recommended: <span className="font-mono">{hwProfile.recommended_model}</span>
+                      {" — "}Recommended: <strong>{hwProfile.recommended_model}</strong>
                     </div>
                   )}
                   <div className="onboarding-inline-row">
@@ -637,7 +637,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         setPullModelName(e.target.value);
                       }}
                       placeholder="Model to download (e.g. llama3.2:3b)"
-                      className="onboarding-input font-mono"
+                      className="onboarding-input"
                     />
                     <button
                       type="button"
@@ -649,7 +649,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     </button>
                   </div>
                   {pullProgressText && (
-                    <div className="font-mono" style={{ fontSize: "11px", marginTop: "6px", color: "#22d3ee" }}>
+                    <div style={{ fontSize: "var(--text-xs)", marginTop: "6px", color: "#22d3ee" }}>
                       {pullProgressText}{pullPercent !== null ? ` (${pullPercent}%)` : ""}
                     </div>
                   )}
@@ -685,7 +685,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             <span className="param-title">FreeLLMAPI Base URL</span>
                             <input
                               type="text"
-                              className="onboarding-input font-mono"
+                              className="onboarding-input"
                               value={freeLlmBaseUrl}
                               onChange={(e) => setFreeLlmBaseUrl(e.target.value)}
                               placeholder="http://localhost:3001/v1"
@@ -695,7 +695,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <div className="onboarding-inline-row">
                           <input
                             type="password"
-                            className="onboarding-input font-mono"
+                            className="onboarding-input"
                             value={apiKeys[spec.id] || ""}
                             onChange={(e) => setApiKeys((prev) => ({ ...prev, [spec.id]: e.target.value }))}
                             placeholder={configuredMap[spec.id] ? "Saved in Windows Keyring (enter new key to replace)" : spec.placeholderKey}
@@ -703,7 +703,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           <input
                             type="text"
                             list={`models-${spec.id}`}
-                            className="onboarding-input font-mono"
+                            className="onboarding-input"
                             style={{ maxWidth: "240px" }}
                             value={cloudModels[spec.id] ?? spec.defaultModel}
                             onChange={(e) => setCloudModels((prev) => ({ ...prev, [spec.id]: e.target.value }))}
@@ -722,7 +722,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           </button>
                         </div>
                         {testState?.msg && (
-                          <div className="font-mono" style={{ fontSize: "11px", color: testState.ok ? "#2dd4bf" : "#fb7185" }}>
+                          <div style={{ fontSize: "var(--text-xs)", color: testState.ok ? "#2dd4bf" : "#fb7185" }}>
                             {testState.msg}
                           </div>
                         )}
@@ -791,7 +791,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   </button>
                 </div>
                 {obsidianPreview && (
-                  <div className="font-mono" style={{ fontSize: "11px", color: "#2dd4bf", marginTop: "6px" }}>
+                  <div style={{ fontSize: "var(--text-xs)", color: "#2dd4bf", marginTop: "6px" }}>
                     {obsidianPreview}
                   </div>
                 )}
@@ -843,12 +843,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     : aiMode}
                 </div>
                 {(aiMode === "local_only" || aiMode === "auto_fallback") && (
-                  <div><strong>Local Model:</strong> <span className="font-mono">{localModel}</span></div>
+                  <div><strong>Local Model:</strong> {localModel}</div>
                 )}
                 {(aiMode === "cloud_only" || aiMode === "auto_fallback") && (
                   <div>
                     <strong>Active Cloud Provider:</strong> {selectedCloud} (
-                    <span className="font-mono">{cloudModels[selectedCloud]}</span>)
+                    {cloudModels[selectedCloud]})
                   </div>
                 )}
                 <div><strong>Workspace Folder:</strong> <span className="font-mono">{workspaceRoot || "(Default)"}</span></div>

@@ -151,8 +151,8 @@ export const AnnotationOverlay: React.FC = () => {
             background: "rgba(3, 14, 20, 0.88)",
             border: "1px solid rgba(34, 211, 238, 0.5)",
             color: "#22d3ee",
-            fontFamily: "monospace",
-            fontSize: "11px",
+            fontFamily: "var(--font-mono)",
+            fontSize: "var(--text-code)",
           }}
         >
           {overlay.tool} ({overlay.x}, {overlay.y})
@@ -184,13 +184,12 @@ export const AnnotationOverlay: React.FC = () => {
             border: "1px solid #10b981",
             boxShadow: "0 0 20px rgba(16, 185, 129, 0.4)",
             color: "#6ee7b7",
-            fontFamily: "ui-sans-serif, system-ui, sans-serif",
-            fontSize: "13px",
-            fontWeight: 600,
-            letterSpacing: "0.02em",
+            fontFamily: "var(--font-ui)",
+            fontSize: "var(--text-sm)",
+            fontWeight: 500,
           }}
         >
-          GUIDE · {overlay.label}
+          Guide · {overlay.label}
         </div>
       </div>
     );
@@ -284,15 +283,15 @@ export const AnnotationOverlay: React.FC = () => {
           border: "1px solid #10b981",
           boxShadow: "0 0 16px rgba(16, 185, 129, 0.35)",
           color: "#6ee7b7",
-          fontFamily: "ui-sans-serif, system-ui, sans-serif",
-          fontSize: "12px",
-          fontWeight: 600,
+          fontFamily: "var(--font-ui)",
+          fontSize: "var(--text-xs)",
+          fontWeight: 500,
           whiteSpace: "nowrap",
           overflow: "hidden",
           textOverflow: "ellipsis",
         }}
       >
-        GUIDE · {overlay.label}
+        Guide · {overlay.label}
       </div>
     </div>
   );

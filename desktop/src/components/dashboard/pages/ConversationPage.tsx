@@ -498,17 +498,18 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
             onClick={onNewThread}
             style={{
               flex: 1,
-              padding: "9px 10px",
+              padding: "8px 10px",
               borderRadius: "999px",
               border: "none",
               background: "var(--text-primary)",
               color: "var(--bg-deep)",
-              fontSize: "12.5px",
-              fontWeight: 600,
+              fontFamily: "var(--font-ui)",
+              fontSize: "var(--text-sm)",
+              fontWeight: 500,
               cursor: "pointer",
             }}
           >
-            + New Chat
+            + New chat
           </button>
           {onNewProjectThread && (
             <button
@@ -520,9 +521,10 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 background: "rgba(34, 211, 238, 0.12)",
                 color: "#67e8f9",
                 borderRadius: "999px",
-                padding: "9px 10px",
-                fontSize: "12.5px",
-                fontWeight: 600,
+                padding: "8px 10px",
+                fontFamily: "var(--font-ui)",
+                fontSize: "var(--text-sm)",
+                fontWeight: 500,
                 cursor: "pointer",
                 whiteSpace: "nowrap",
               }}
@@ -532,8 +534,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           )}
         </div>
 
-        <div className="font-mono" style={{ fontSize: "10px", opacity: 0.5, letterSpacing: "0.08em", padding: "0 4px" }}>
-          HISTORY ({threads.length})
+        <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500, color: "var(--text-muted)", padding: "0 4px" }}>
+          History ({threads.length})
         </div>
 
         <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
@@ -558,8 +560,10 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div
                     style={{
-                      fontSize: "13px",
-                      fontWeight: isActive ? 600 : 400,
+                      fontFamily: "var(--font-ui)",
+                      fontSize: "var(--text-sm)",
+                      fontWeight: isActive ? 500 : 400,
+                      color: "var(--text-primary)",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
@@ -567,7 +571,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   >
                     {t.title}
                   </div>
-                  <div style={{ fontSize: "11px", opacity: t.mode === "project" ? 0.9 : 0.5, marginTop: "2px", color: t.mode === "project" ? "#67e8f9" : undefined }}>
+                  <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", marginTop: "2px", color: t.mode === "project" ? "#67e8f9" : "var(--text-muted)" }}>
                     {(() => {
                       const compLabel = t.companion.charAt(0).toUpperCase() + t.companion.slice(1);
                       if (t.mode === "project") {
@@ -591,10 +595,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     style={{
                       background: "transparent",
                       border: "none",
-                      color: "inherit",
-                      opacity: 0.45,
+                      color: "var(--text-muted)",
                       cursor: "pointer",
-                      fontSize: "14px",
+                      fontSize: "var(--text-sm)",
                       padding: "2px 5px",
                     }}
                   >
@@ -623,8 +626,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
             {renderAvatar(34, isGenerating)}
             <div>
-              <div style={{ fontFamily: "var(--font-serif)", fontSize: "20px", fontWeight: 400, lineHeight: 1.1 }}>{activeMeta.label}</div>
-              <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>{activeMeta.tagline}</div>
+              <div style={{ fontFamily: "var(--font-display)", fontSize: "var(--text-heading)", fontWeight: 600, lineHeight: 1.2, color: "var(--text-primary)" }}>{activeMeta.label}</div>
+              <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>{activeMeta.tagline}</div>
             </div>
           </div>
 
@@ -662,8 +665,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                         borderRadius: "999px",
                         border: "none",
                         cursor: "pointer",
-                        fontSize: "11px",
-                        fontWeight: sel ? 600 : 400,
+                        fontFamily: "var(--font-ui)",
+                        fontSize: "var(--text-xs)",
+                        fontWeight: 500,
                         background: sel ? "rgba(34, 211, 238, 0.22)" : "transparent",
                         color: sel ? "#22d3ee" : "var(--text-secondary)",
                       }}
@@ -690,8 +694,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       borderRadius: "999px",
                       border: "none",
                       cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: sel ? 600 : 400,
+                      fontFamily: "var(--font-ui)",
+                      fontSize: "var(--text-xs)",
+                      fontWeight: 500,
                       background: sel ? "var(--text-primary)" : "transparent",
                       color: sel ? "var(--bg-deep)" : "var(--text-secondary)",
                     }}
@@ -714,18 +719,19 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
             alignItems: "center",
             justifyContent: "space-between",
             gap: "10px",
-            fontSize: "12px",
+            fontFamily: "var(--font-ui)",
+            fontSize: "var(--text-xs)",
           }}
         >
           {isProjectMode ? (
             <>
               <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: 1 }}>
                 <span
-                  className="font-mono"
                   style={{
-                    fontSize: "10px",
-                    fontWeight: 600,
-                    padding: "2px 7px",
+                    fontFamily: "var(--font-ui)",
+                    fontSize: "var(--text-xs)",
+                    fontWeight: 500,
+                    padding: "2px 8px",
                     borderRadius: "999px",
                     border: "1px solid rgba(34, 211, 238, 0.45)",
                     background: "rgba(34, 211, 238, 0.14)",
@@ -733,12 +739,13 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     flexShrink: 0,
                   }}
                 >
-                  PROJECT
+                  Project
                 </span>
                 <span
                   className="font-mono"
                   title={activeWorkspaceRoot}
                   style={{
+                    fontSize: "var(--text-code)",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
@@ -754,9 +761,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   type="button"
                   className="caelus-chip"
                   onClick={() => onChangeProjectFolder(activeThreadId)}
-                  style={{ padding: "3px 10px", fontSize: "11px", flexShrink: 0 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--text-xs)", fontWeight: 500, flexShrink: 0 }}
                 >
-                  Change Folder
+                  Change folder
                 </button>
               )}
             </>
@@ -764,11 +771,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
             <>
               <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: 1 }}>
                 <span
-                  className="font-mono"
                   style={{
-                    fontSize: "10px",
-                    fontWeight: 600,
-                    padding: "2px 7px",
+                    fontFamily: "var(--font-ui)",
+                    fontSize: "var(--text-xs)",
+                    fontWeight: 500,
+                    padding: "2px 8px",
                     borderRadius: "999px",
                     border: "1px solid var(--border-subtle)",
                     background: "rgba(255, 255, 255, 0.05)",
@@ -776,7 +783,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     flexShrink: 0,
                   }}
                 >
-                  GENERAL CHAT
+                  General chat
                 </span>
                 <span
                   style={{
@@ -794,9 +801,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   type="button"
                   className="caelus-chip"
                   onClick={onNewProjectThread}
-                  style={{ padding: "3px 10px", fontSize: "11px", flexShrink: 0 }}
+                  style={{ padding: "4px 10px", fontSize: "var(--text-xs)", fontWeight: 500, flexShrink: 0 }}
                 >
-                  Open Project Folder...
+                  Open project folder...
                 </button>
               )}
             </>
@@ -805,20 +812,20 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
 
         {/* Messages Stream */}
         <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
-          <div style={{ maxWidth: "740px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "16px" }}>
+          <div style={{ maxWidth: "720px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "24px" }}>
             {!hasUserMessages && (
               <div style={{ textAlign: "center", padding: "24px 16px 12px", display: "flex", flexDirection: "column", alignItems: "center", gap: "12px" }}>
                 {renderAvatar(108, pttActive)}
                 <div className="noir-status-pill" style={{ marginBottom: 0 }}>
                   <span className={`noir-dot ${daemonConnected ? "online" : "offline"}`} />
-                  <span className="font-mono">
+                  <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}>
                     {daemonConnected ? "Ready · Private on your PC" : `Standby · ${gatewayPolicy.replace("_", " ")}`}
                   </span>
                 </div>
-                <div style={{ fontFamily: "var(--font-serif)", fontSize: "28px", fontWeight: 400, lineHeight: 1.15 }}>
+                <div style={{ fontFamily: "var(--font-display)", fontSize: "var(--text-greeting)", fontWeight: 600, lineHeight: 1.15, letterSpacing: "-0.02em", color: "var(--text-primary)" }}>
                   {getTimeGreeting()}, <em>welcome back</em>
                 </div>
-                <p style={{ fontSize: "13.5px", color: "var(--text-secondary)", maxWidth: "460px", margin: 0 }}>
+                <p style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)", maxWidth: "460px", margin: 0, lineHeight: 1.55 }}>
                   {activeMeta.label} ({activeMeta.tagline}) is ready. Press <kbd className="search-kbd">Ctrl+Space</kbd> to summon anywhere, or hold <kbd className="search-kbd">Ctrl+Shift+Space</kbd> to speak.
                 </p>
                 <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center", marginTop: "6px" }}>
@@ -827,7 +834,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       key={i}
                       onClick={() => onSendMessage(sp)}
                       className="caelus-chip"
-                      style={{ padding: "7px 14px", fontSize: "12.5px" }}
+                      style={{ padding: "7px 14px", fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", fontWeight: 500 }}
                     >
                       {sp}
                     </button>
@@ -866,10 +873,10 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   <div
                     role="separator"
                     aria-label={`Switched to ${companionLabel(switchedCompanion)}`}
-                    style={{ display: "flex", alignItems: "center", gap: "10px", fontSize: "11px", color: "var(--text-muted)" }}
+                    style={{ display: "flex", alignItems: "center", gap: "10px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
                   >
                     <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
-                    <span className="font-mono">Switched to {companionLabel(switchedCompanion)}</span>
+                    <span>Switched to {companionLabel(switchedCompanion)}</span>
                     <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
                   </div>
                 )}
@@ -878,25 +885,27 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     display: "flex",
                     flexDirection: "column",
                     alignItems: isUser ? "flex-end" : "flex-start",
-                    gap: "4px",
+                    gap: "6px",
                   }}
                 >
                   <div
                     style={{
-                      maxWidth: isUser ? "78%" : "92%",
-                      padding: isUser ? "11px 16px" : "4px 0",
+                      maxWidth: isUser ? "78%" : "100%",
+                      padding: isUser ? "11px 16px" : "2px 0",
                       borderRadius: isUser ? "16px 16px 4px 16px" : "0",
                       background: isUser ? "var(--bg-card-hover)" : "transparent",
                       border: isUser ? "1px solid var(--border-subtle)" : "none",
                       color: "var(--text-primary)",
-                      fontSize: "14.5px",
-                      lineHeight: 1.65,
+                      fontFamily: isUser ? "var(--font-ui)" : "var(--font-display)",
+                      fontSize: isUser ? "var(--text-sm)" : "var(--text-reply)",
+                      fontWeight: 400,
+                      lineHeight: isUser ? 1.55 : "var(--leading-reply)",
                       whiteSpace: "pre-wrap",
                     }}
                   >
                     {!isUser && (
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px", fontSize: "11.5px", opacity: 0.65 }}>
-                        <span style={{ fontWeight: 600 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "6px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        <span style={{ fontWeight: 500, color: "var(--text-secondary)" }}>
                           {msg.companion ? companionLabel(msg.companion) : activeMeta.label}
                         </span>
                         <button
@@ -906,9 +915,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                           style={{
                             background: "transparent",
                             border: "none",
-                            color: "inherit",
+                            color: "var(--text-muted)",
                             cursor: "pointer",
-                            fontSize: "11px",
+                            fontFamily: "var(--font-ui)",
+                            fontSize: "var(--text-xs)",
+                            fontWeight: 500,
                             padding: 0,
                           }}
                         >
@@ -954,7 +965,6 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                             return (
                               <span
                                 key={`${msg.id}_cite_${cIdx}`}
-                                className="font-mono"
                                 style={{
                                   display: "inline-block",
                                   maxWidth: "340px",
@@ -962,8 +972,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                                   textOverflow: "ellipsis",
                                   whiteSpace: "nowrap",
                                   verticalAlign: "bottom",
-                                  fontSize: "10px",
-                                  padding: "2px 7px",
+                                  fontFamily: "var(--font-ui)",
+                                  fontSize: "var(--text-xs)",
+                                  padding: "2px 8px",
                                   borderRadius: "4px",
                                   border: `1px solid ${tierColor}55`,
                                   background: "rgba(15, 23, 42, 0.55)",
@@ -986,62 +997,65 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                           const isOpen = !!expandedTraces[traceKey];
                           const isFailed = tr.status === "failed";
                           return (
-                            <div
-                              key={traceKey}
-                              style={{
-                                border: `1px solid ${isFailed ? "rgba(244, 63, 94, 0.35)" : "rgba(45, 212, 191, 0.25)"}`,
-                                borderRadius: "8px",
-                                background: "rgba(3, 14, 20, 0.45)",
-                                fontSize: "12px",
-                              }}
-                            >
-                              <button
-                                type="button"
-                                aria-expanded={isOpen}
-                                onClick={() => setExpandedTraces((prev) => ({ ...prev, [traceKey]: !isOpen }))}
+                              <div
+                                key={traceKey}
                                 style={{
-                                  width: "100%",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: "8px",
-                                  padding: "6px 10px",
-                                  background: "transparent",
-                                  border: "none",
-                                  color: "inherit",
-                                  cursor: "pointer",
-                                  fontFamily: "var(--font-mono)",
-                                  fontSize: "11px",
+                                  border: `1px solid ${isFailed ? "rgba(244, 63, 94, 0.35)" : "rgba(45, 212, 191, 0.25)"}`,
+                                  borderRadius: "8px",
+                                  background: "rgba(3, 14, 20, 0.45)",
+                                  fontFamily: "var(--font-ui)",
+                                  fontSize: "var(--text-xs)",
                                 }}
                               >
-                                <span>
-                                  {isOpen ? "▾" : "▸"} {tr.toolName}
-                                </span>
-                                <span style={{ opacity: 0.75 }}>
-                                  {tr.isCached ? "cached · " : ""}
-                                  {tr.durationMs != null ? `${Math.round(tr.durationMs)}ms · ` : ""}
-                                  <span style={{ color: isFailed ? "#fb7185" : "#2dd4bf" }}>{tr.status}</span>
-                                </span>
-                              </button>
-                              {isOpen && tr.summary && (
-                                <pre
+                                <button
+                                  type="button"
+                                  aria-expanded={isOpen}
+                                  onClick={() => setExpandedTraces((prev) => ({ ...prev, [traceKey]: !isOpen }))}
                                   style={{
-                                    margin: 0,
-                                    padding: "6px 10px 8px",
-                                    borderTop: "1px solid rgba(255,255,255,0.06)",
-                                    fontFamily: "var(--font-mono)",
-                                    fontSize: "11px",
-                                    whiteSpace: "pre-wrap",
-                                    wordBreak: "break-word",
-                                    maxHeight: "160px",
-                                    overflowY: "auto",
-                                    opacity: 0.85,
+                                    width: "100%",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: "8px",
+                                    padding: "6px 10px",
+                                    background: "transparent",
+                                    border: "none",
+                                    color: "inherit",
+                                    cursor: "pointer",
+                                    fontFamily: "var(--font-ui)",
+                                    fontSize: "var(--text-xs)",
+                                    fontWeight: 500,
                                   }}
                                 >
-                                  {tr.summary}
-                                </pre>
-                              )}
-                            </div>
+                                  <span>
+                                    {isOpen ? "▾" : "▸"} {tr.toolName}
+                                  </span>
+                                  <span style={{ color: "var(--text-muted)" }}>
+                                    {tr.isCached ? "cached · " : ""}
+                                    {tr.durationMs != null ? `${Math.round(tr.durationMs)}ms · ` : ""}
+                                    <span style={{ color: isFailed ? "#fb7185" : "#2dd4bf" }}>{tr.status}</span>
+                                  </span>
+                                </button>
+                                {isOpen && tr.summary && (
+                                  <pre
+                                    className="font-mono"
+                                    style={{
+                                      margin: 0,
+                                      padding: "8px 10px",
+                                      borderTop: "1px solid rgba(255,255,255,0.06)",
+                                      fontFamily: "var(--font-mono)",
+                                      fontSize: "var(--text-code)",
+                                      whiteSpace: "pre-wrap",
+                                      wordBreak: "break-word",
+                                      maxHeight: "160px",
+                                      overflowY: "auto",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                  >
+                                    {tr.summary}
+                                  </pre>
+                                )}
+                              </div>
                           );
                         })}
                       </div>
@@ -1049,17 +1063,18 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     {msg.failoverProvider && (
                       <div style={{ marginTop: "6px" }}>
                         <span
-                          className="font-mono"
                           style={{
-                            fontSize: "10px",
-                            padding: "2px 7px",
+                            fontFamily: "var(--font-ui)",
+                            fontSize: "var(--text-xs)",
+                            fontWeight: 500,
+                            padding: "2px 8px",
                             borderRadius: "4px",
                             background: "rgba(245, 158, 11, 0.16)",
                             border: "1px solid rgba(245, 158, 11, 0.45)",
                             color: "#fbbf24",
                           }}
                         >
-                          CLOUD ({msg.failoverProvider})
+                          Cloud ({msg.failoverProvider})
                         </span>
                       </div>
                     )}
@@ -1070,9 +1085,10 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                             key={note}
                             role="note"
                             style={{
-                              fontSize: "11px",
-                              lineHeight: 1.4,
-                              padding: "4px 8px",
+                              fontFamily: "var(--font-ui)",
+                              fontSize: "var(--text-xs)",
+                              lineHeight: 1.45,
+                              padding: "6px 10px",
                               borderRadius: "4px",
                               background: "var(--status-amber-glow)",
                               borderLeft: "2px solid var(--status-amber)",
@@ -1085,7 +1101,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       </div>
                     )}
                     {msg.isInterrupted && (
-                      <div style={{ fontSize: "11px", opacity: 0.55, marginTop: "6px" }}>Stopped</div>
+                      <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: "6px" }}>Stopped</div>
                     )}
                   </div>
                 </div>
@@ -1099,7 +1115,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   display: "flex",
                   gap: "12px",
                   alignSelf: "flex-start",
-                  maxWidth: "85%",
+                  maxWidth: "100%",
                 }}
               >
                 <div style={{ marginTop: "4px", flexShrink: 0 }}>{renderAvatar(28, true)}</div>
@@ -1109,8 +1125,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     borderRadius: "16px 16px 16px 4px",
                     background: "rgba(255, 255, 255, 0.04)",
                     border: "1px solid rgba(34, 211, 238, 0.22)",
-                    fontSize: "14px",
-                    lineHeight: 1.55,
+                    fontFamily: "var(--font-display)",
+                    fontSize: "var(--text-reply)",
+                    fontWeight: 400,
+                    lineHeight: "var(--leading-reply)",
+                    color: "var(--text-primary)",
                     whiteSpace: "pre-wrap",
                     wordBreak: "break-word",
                   }}
@@ -1118,35 +1137,36 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   {streamingFailoverProvider && (
                     <div style={{ marginBottom: "6px" }}>
                       <span
-                        className="font-mono"
                         style={{
-                          fontSize: "10px",
-                          padding: "2px 7px",
+                          fontFamily: "var(--font-ui)",
+                          fontSize: "var(--text-xs)",
+                          fontWeight: 500,
+                          padding: "2px 8px",
                           borderRadius: "4px",
                           background: "rgba(245, 158, 11, 0.16)",
                           border: "1px solid rgba(245, 158, 11, 0.45)",
                           color: "#fbbf24",
                         }}
                       >
-                        CLOUD ({streamingFailoverProvider})
+                        Cloud ({streamingFailoverProvider})
                       </span>
                     </div>
                   )}
                   {streamingText ? (
                     <MarkdownText content={streamingText} />
                   ) : (
-                    <span style={{ opacity: 0.75, fontSize: "13px" }} role="status">
+                    <span style={{ fontFamily: "var(--font-ui)", color: "var(--text-secondary)", fontSize: "var(--text-sm)" }} role="status">
                       {streamingStatus || `${activeMeta.label} is thinking...`}
                       {isModelLoading && (
                         <>
-                          {loadingModel && <span className="font-mono"> · {loadingModel}</span>}
-                          <span className="font-mono" aria-hidden="true" style={{ opacity: 0.7 }}> · {loadingElapsed}s</span>
+                          {loadingModel && <span> · {loadingModel}</span>}
+                          <span aria-hidden="true" style={{ color: "var(--text-muted)" }}> · {loadingElapsed}s</span>
                         </>
                       )}
                     </span>
                   )}
                   {streamingTraces.length > 0 && (
-                    <div className="font-mono" style={{ marginTop: "8px", fontSize: "11px", opacity: 0.7 }}>
+                    <div style={{ marginTop: "8px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {streamingTraces.map((tr, i) => (
                         <div key={`st_tr_${i}`}>
                           • {tr.toolName}: {tr.status}
@@ -1167,7 +1187,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           {(screenContext || screenError) && (
             <div
               style={{
-                maxWidth: "740px",
+                maxWidth: "720px",
                 margin: "0 auto 8px",
                 display: "flex",
                 alignItems: "center",
@@ -1185,7 +1205,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     borderRadius: "10px",
                     background: "rgba(34, 211, 238, 0.1)",
                     border: "1px solid rgba(34, 211, 238, 0.35)",
-                    fontSize: "12px",
+                    fontFamily: "var(--font-ui)",
+                    fontSize: "var(--text-xs)",
                     color: "#a5f3fc",
                   }}
                   title={screenContext.summary}
@@ -1194,10 +1215,10 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     <span
                       title={`Local context window is ${screenContext.context_hint.num_ctx} tokens; this capture is ~${screenContext.context_hint.approx_tokens} tokens (${screenContext.context_hint.image_width}×${screenContext.context_hint.image_height}, ${screenContext.context_hint.ocr_line_count} OCR lines). If replies fail, raise num_ctx in Settings → Models or start a fresh chat.`}
                       style={{
-                        fontSize: "11px",
+                        fontSize: "var(--text-xs)",
                         lineHeight: 1,
                         color: "var(--status-amber)",
-                        opacity: screenContext.context_hint.token_warning ? 1 : 0.7,
+                        opacity: screenContext.context_hint.token_warning ? 1 : 0.75,
                       }}
                     >
                       ⚠
@@ -1217,7 +1238,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       }}
                     />
                   )}
-                  <span className="font-mono" style={{ maxWidth: "280px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span style={{ maxWidth: "280px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {screenContext.window_title || "Screen captured"}
                   </span>
                   <button
@@ -1231,7 +1252,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       color: "inherit",
                       cursor: "pointer",
                       padding: "0 2px",
-                      fontSize: "13px",
+                      fontSize: "var(--text-sm)",
                       lineHeight: 1,
                     }}
                   >
@@ -1249,7 +1270,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     borderRadius: "10px",
                     background: "rgba(244, 63, 94, 0.12)",
                     border: "1px solid rgba(244, 63, 94, 0.35)",
-                    fontSize: "12px",
+                    fontFamily: "var(--font-ui)",
+                    fontSize: "var(--text-xs)",
                     color: "#fda4af",
                   }}
                 >
@@ -1264,7 +1286,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       color: "inherit",
                       cursor: "pointer",
                       padding: "0 2px",
-                      fontSize: "13px",
+                      fontSize: "var(--text-sm)",
                       lineHeight: 1,
                     }}
                   >
@@ -1277,7 +1299,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           {!isGenerating && lastAssistantCompanion && lastAssistantCompanion !== selectedFamily && (
             <div
               role="status"
-              style={{ maxWidth: "740px", margin: "0 auto 6px", padding: "0 4px", fontSize: "11.5px", color: "var(--text-muted)" }}
+              style={{ maxWidth: "720px", margin: "0 auto 6px", padding: "0 4px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
             >
               {activeMeta.label} will answer next
             </div>
@@ -1285,7 +1307,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           {mentionFiles.length > 0 && mentionQuery !== null && (
             <div
               style={{
-                maxWidth: "740px",
+                maxWidth: "720px",
                 margin: "0 auto 6px",
                 background: "rgba(9, 18, 28, 0.96)",
                 border: "1px solid rgba(34, 211, 238, 0.3)",
@@ -1301,6 +1323,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   key={fp}
                   type="button"
                   onClick={() => applyMention(fp)}
+                  className="font-mono"
                   style={{
                     textAlign: "left",
                     padding: "6px 10px",
@@ -1308,7 +1331,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     border: "none",
                     cursor: "pointer",
                     fontFamily: "var(--font-mono)",
-                    fontSize: "12px",
+                    fontSize: "var(--text-code)",
                     color: idx === mentionIndex ? "#22d3ee" : "inherit",
                     background: idx === mentionIndex ? "rgba(34, 211, 238, 0.14)" : "transparent",
                   }}
@@ -1320,7 +1343,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           )}
           <div
             style={{
-              maxWidth: "740px",
+              maxWidth: "720px",
               margin: "0 auto",
               background: "var(--bg-card)",
               border: "1px solid var(--border-medium)",
@@ -1342,7 +1365,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   setCursorPos(next.length);
                   setTimeout(() => textareaRef.current?.focus(), 20);
                 }}
-                style={{ alignSelf: "center", padding: "6px 10px" }}
+                style={{ alignSelf: "center", padding: "6px 10px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}
               >
                 @ File
               </button>
@@ -1356,6 +1379,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               style={{
                 alignSelf: "center",
                 padding: "6px 10px",
+                fontFamily: "var(--font-ui)",
+                fontSize: "var(--text-xs)",
+                fontWeight: 500,
                 borderColor: screenContext ? "rgba(34, 211, 238, 0.55)" : undefined,
                 color: screenContext ? "#67e8f9" : undefined,
               }}
@@ -1370,6 +1396,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               style={{
                 alignSelf: "center",
                 padding: "6px 10px",
+                fontFamily: "var(--font-ui)",
+                fontSize: "var(--text-xs)",
+                fontWeight: 500,
                 borderColor: pttActive ? "rgba(244, 63, 94, 0.55)" : undefined,
                 color: pttActive ? "#fda4af" : undefined,
               }}
@@ -1382,7 +1411,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   display: "flex",
                   alignItems: "center",
                   gap: "8px",
-                  fontSize: "11px",
+                  fontFamily: "var(--font-ui)",
+                  fontSize: "var(--text-xs)",
                   padding: "3px 8px",
                   borderRadius: "8px",
                   background: voiceError ? "rgba(244, 63, 94, 0.14)" : "rgba(56, 189, 248, 0.12)",
@@ -1395,7 +1425,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 }}
                 title={voiceError || voiceTranscript || voiceState}
               >
-                <span style={{ textTransform: "uppercase", fontWeight: 600 }}>{voiceState}</span>
+                <span style={{ fontWeight: 500 }}>{voiceState.charAt(0).toUpperCase() + voiceState.slice(1)}</span>
                 {voiceState === "listening" && (
                   <div style={{ width: "44px", height: "5px", background: "rgba(255,255,255,0.15)", borderRadius: "3px", overflow: "hidden" }}>
                     <div style={{ width: `${Math.round(voiceLevel * 100)}%`, height: "100%", background: "#38bdf8", transition: "width 60ms linear" }} />
@@ -1404,7 +1434,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 {voiceError ? (
                   <span>{voiceError}</span>
                 ) : voiceTranscript && (voiceState === "thinking" || voiceState === "speaking") ? (
-                  <span style={{ opacity: 0.85 }}>&ldquo;{voiceTranscript}&rdquo;</span>
+                  <span>&ldquo;{voiceTranscript}&rdquo;</span>
                 ) : null}
               </div>
             )}
@@ -1430,11 +1460,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                 background: "transparent",
                 border: "none",
                 outline: "none",
-                color: "inherit",
-                fontSize: "14px",
+                color: "var(--text-primary)",
+                fontSize: "var(--text-sm)",
                 lineHeight: 1.5,
                 resize: "none",
-                fontFamily: "inherit",
+                fontFamily: "var(--font-ui)",
                 padding: "6px 4px",
               }}
             />
@@ -1447,8 +1477,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   border: "1px solid rgba(244, 63, 94, 0.45)",
                   background: "rgba(244, 63, 94, 0.16)",
                   color: "#ffe4e6",
-                  fontSize: "12.5px",
-                  fontWeight: 600,
+                  fontFamily: "var(--font-ui)",
+                  fontSize: "var(--text-sm)",
+                  fontWeight: 500,
                   cursor: "pointer",
                 }}
               >
@@ -1464,8 +1495,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   border: "none",
                   background: inputText.trim() ? "var(--text-primary)" : "var(--bg-card-hover)",
                   color: inputText.trim() ? "var(--bg-deep)" : "var(--text-muted)",
-                  fontSize: "12.5px",
-                  fontWeight: 600,
+                  fontFamily: "var(--font-ui)",
+                  fontSize: "var(--text-sm)",
+                  fontWeight: 500,
                   cursor: inputText.trim() ? "pointer" : "default",
                 }}
               >

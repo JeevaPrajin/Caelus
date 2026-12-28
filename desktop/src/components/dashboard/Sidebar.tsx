@@ -112,12 +112,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
         {!collapsed && (daemonCommit || daemonStartedAt) && (
           <div
-            className="font-mono"
-            style={{ fontSize: "10px", opacity: 0.6, padding: "6px 10px 2px", lineHeight: 1.35 }}
+            style={{
+              fontFamily: "var(--font-ui)",
+              fontSize: "var(--text-xs)",
+              color: "var(--text-muted)",
+              padding: "6px 10px 2px",
+              lineHeight: 1.4,
+            }}
             title={`Daemon commit: ${daemonCommit || "unknown"} | Started: ${daemonStartedAt || "unknown"}`}
           >
-            <div>build: {daemonCommit || "unknown"}</div>
-            {daemonStartedAt && <div>up: {daemonStartedAt.replace("T", " ").slice(0, 19)}Z</div>}
+            <div>Build: {daemonCommit || "unknown"}</div>
+            {daemonStartedAt && <div>Up: {daemonStartedAt.replace("T", " ").slice(0, 19)}Z</div>}
           </div>
         )}
       </div>
