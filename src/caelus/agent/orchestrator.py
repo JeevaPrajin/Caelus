@@ -736,14 +736,26 @@ class AgentOrchestrator:
         model_num_ctx: Optional[int] = None
         try:
             policy_val = getattr(getattr(self.gateway, "policy", None), "value", "")
-            if policy_val == "cloud_only":
-                cand_ctx = getattr(getattr(self.gateway, "openrouter", None), "context_window", None)
+            base_gw = getattr(self.gateway, "_gateway", self.gateway)
+            cloud_prov = getattr(self.gateway, "openrouter", None)
+            if cloud_prov is None:
+                cloud_prov = getattr(base_gw, "openrouter", None)
+            cloud_usable = cloud_prov is not None and (
+                not bool(getattr(cloud_prov, "requires_api_key", True))
+                or bool(str(getattr(cloud_prov, "api_key", "") or "").strip())
+            )
+            use_cloud_ctx = policy_val == "cloud_only" or (
+                policy_val == "auto_fallback"
+                and getattr(self.gateway, "task_tier", None) == "cloud"
+                and cloud_usable
+            )
+            if use_cloud_ctx:
+                cand_ctx = getattr(cloud_prov, "context_window", None)
             else:
                 cand_ctx = getattr(getattr(getattr(self.gateway, "ollama", None), "inference_config", None), "num_ctx", None)
             if isinstance(cand_ctx, int) and not isinstance(cand_ctx, bool) and cand_ctx > 0:
                 model_num_ctx = cand_ctx
-            if policy_val != "cloud_only" and model_num_ctx is not None:
-                base_gw = getattr(self.gateway, "_gateway", self.gateway)
+            if not use_cloud_ctx and model_num_ctx is not None:
                 gov = getattr(base_gw, "resource_governor", None)
                 if gov is not None and hasattr(gov, "get_effective_num_ctx"):
                     ol = getattr(self.gateway, "ollama", None)
@@ -764,6 +776,7 @@ class AgentOrchestrator:
         tool_schema_tokens = estimate_tools_tokens(initial_tools)
         dynamic_budget: Optional[int] = None
         working_history: List[ChatMessage] = [m.model_copy(deep=True) for m in history]
+        mid_turn_compact_kwargs: Dict[str, Any] = {"session_id": session_id}
 
         if self.compactor:
             _transition_state(TurnState.COMPACTING, "Compacting conversational context")
@@ -776,9 +789,10 @@ class AgentOrchestrator:
                     if isinstance(cand_budget, int) and not isinstance(cand_budget, bool):
                         dynamic_budget = cand_budget
                 sig_params = inspect.signature(self.compactor.compact).parameters
-                if "session_id" in sig_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                ):
+                accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if "persist" in sig_params or accepts_varkw:
+                    mid_turn_compact_kwargs["persist"] = False
+                if "session_id" in sig_params or accepts_varkw:
                     compacted, _ = await self.compactor.compact(
                         list(history),
                         session_id=session_id,
@@ -1064,7 +1078,7 @@ class AgentOrchestrator:
                                 working_history, _ = await self.compactor.compact(
                                     working_history,
                                     budget_override=tight_budget,
-                                    session_id=session_id,
+                                    **mid_turn_compact_kwargs,
                                 )
                             except Exception:
                                 pass
@@ -1304,7 +1318,7 @@ class AgentOrchestrator:
                                     working_history, _ = await self.compactor.compact(
                                         working_history,
                                         budget_override=dynamic_budget,
-                                        session_id=session_id,
+                                        **mid_turn_compact_kwargs,
                                     )
                         cached_env = ToolResultEnvelope(
                             tool_name=tc.name,
@@ -1512,7 +1526,7 @@ class AgentOrchestrator:
                                 working_history, _ = await self.compactor.compact(
                                     working_history,
                                     budget_override=dynamic_budget,
-                                    session_id=session_id,
+                                    **mid_turn_compact_kwargs,
                                 )
 
                     tool_dur_ms = round(max(0.0, (time.perf_counter() - t_tool_start) * 1000.0), 2)
