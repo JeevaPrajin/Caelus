@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -22,11 +23,31 @@ from caelus.protocols import (
 from caelus.security.log_scrubber import scrub_secrets_from_string
 from caelus.types import ChatChunk, ChatMessage, ChatResponse, ToolCall, ToolDefinition
 
+logger = logging.getLogger(__name__)
+
 _GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset({"additionalProperties", "default", "$schema"})
 _INVALID_API_KEY_MARKERS = ("api_key_invalid", "api key not valid", "invalid api key")
 
 
-def _extract_api_error_detail(body: str, limit: int = 240) -> str:
+def _sanitize_provider_error(
+    detail: str,
+    api_key: Optional[str] = None,
+    max_chars: int = 300,
+) -> str:
+    """Scrubs known secrets and the configured api_key literal, collapses whitespace, and bounds length."""
+    compact = " ".join(str(detail or "").split())
+    if not compact:
+        return ""
+    stripped_key = (api_key or "").strip()
+    if len(stripped_key) >= 6:
+        compact = compact.replace(stripped_key, "[REDACTED_API_KEY]")
+    scrubbed = scrub_secrets_from_string(compact)
+    if max_chars > 0 and len(scrubbed) > max_chars:
+        return scrubbed[: max_chars - 3] + "..." if max_chars > 3 else scrubbed[:max_chars]
+    return scrubbed
+
+
+def _extract_api_error_detail(body: str, limit: int = 240, api_key: Optional[str] = None) -> str:
     """Extracts a concise, secret-scrubbed error message from OpenAI or Gemini error bodies."""
     raw = (body or "").strip()
     if not raw:
@@ -51,9 +72,7 @@ def _extract_api_error_detail(body: str, limit: int = 240) -> str:
                 detail = parsed["message"].strip()
     except (json.JSONDecodeError, TypeError, ValueError):
         detail = raw
-    compact = " ".join(detail.split())
-    scrubbed = scrub_secrets_from_string(compact)
-    return scrubbed[:limit] if limit > 0 and len(scrubbed) > limit else scrubbed
+    return _sanitize_provider_error(detail, api_key=api_key, max_chars=limit)
 
 
 def _sanitize_gemini_schema(obj: Any) -> Any:
@@ -280,13 +299,15 @@ class OpenAICompatibleProvider(ModelProvider):
                     if response.status_code != 200:
                         error_text = await response.aread()
                         decoded = error_text.decode("utf-8", errors="replace")
-                        detail = _extract_api_error_detail(decoded)
+                        detail = _extract_api_error_detail(decoded, api_key=self.api_key)
+                        safe_body = _sanitize_provider_error(decoded, api_key=self.api_key)
                         if response.status_code in (401, 403):
                             msg = (
                                 f"{self.display_name} authentication failed (HTTP {response.status_code}): {detail}"
                                 if detail
                                 else f"{self.display_name} authentication failed (HTTP {response.status_code}). Invalid API key."
                             )
+                            logger.warning("%s", msg)
                             raise ProviderAuthError(
                                 msg,
                                 provider=self.provider_id,
@@ -303,26 +324,33 @@ class OpenAICompatibleProvider(ModelProvider):
                                 if detail
                                 else f"{self.display_name} rate limit reached (HTTP 429)."
                             )
+                            logger.warning("%s", msg)
                             raise ProviderRateLimitError(
                                 msg,
                                 provider=self.provider_id,
                                 status_code=429,
                             )
                         elif response.status_code in (502, 503, 504):
+                            msg = f"{self.display_name} transient HTTP {response.status_code}: {safe_body}"
+                            logger.warning("%s", msg)
                             raise ProviderUnavailableError(
-                                f"{self.display_name} transient HTTP {response.status_code}: {decoded}",
+                                msg,
                                 provider=self.provider_id,
                                 status_code=response.status_code,
                             )
                         elif 400 <= response.status_code < 500:
+                            msg = f"{self.display_name} returned HTTP {response.status_code}: {safe_body}"
+                            logger.warning("%s", msg)
                             raise ProviderBadRequestError(
-                                f"{self.display_name} returned HTTP {response.status_code}: {decoded}",
+                                msg,
                                 provider=self.provider_id,
                                 status_code=response.status_code,
                             )
                         else:
+                            msg = f"{self.display_name} returned HTTP {response.status_code}: {safe_body}"
+                            logger.warning("%s", msg)
                             raise ProviderUnavailableError(
-                                f"{self.display_name} returned HTTP {response.status_code}: {decoded}",
+                                msg,
                                 provider=self.provider_id,
                                 status_code=response.status_code,
                             )
@@ -349,13 +377,21 @@ class OpenAICompatibleProvider(ModelProvider):
                                         is_429 = "429" in err or "rate limit" in err.lower()
                                     elif err == 429:
                                         is_429 = True
+                                    safe_err = _sanitize_provider_error(
+                                        json.dumps(err, default=str) if isinstance(err, (dict, list)) else str(err),
+                                        api_key=self.api_key,
+                                    )
                                     if is_429:
+                                        msg_out = f"{self.display_name} rate limit reached mid-stream (HTTP 429): {safe_err}"
+                                        logger.warning("%s", msg_out)
                                         raise ProviderRateLimitError(
-                                            f"{self.display_name} rate limit reached mid-stream (HTTP 429): {err}",
+                                            msg_out,
                                             provider=self.provider_id,
                                         )
+                                    msg_out = f"{self.display_name} mid-stream error: {safe_err}"
+                                    logger.warning("%s", msg_out)
                                     raise ProviderBadRequestError(
-                                        f"{self.display_name} mid-stream error: {err}",
+                                        msg_out,
                                         provider=self.provider_id,
                                     )
 
@@ -436,10 +472,12 @@ class OpenAICompatibleProvider(ModelProvider):
                     f"{self.display_name} request timed out after {self.timeout}s.",
                     provider=self.provider_id,
                 ) from e
+            safe_e = _sanitize_provider_error(str(e), api_key=self.api_key)
+            logger.warning("%s streaming HTTP error: %s", self.display_name, safe_e)
             raise ProviderUnavailableError(
-                f"{self.display_name} streaming HTTP error: {e}",
+                f"{self.display_name} streaming HTTP error: {safe_e}",
                 provider=self.provider_id,
-            ) from e
+            ) from None
 
     async def complete_chat(
         self,
@@ -468,13 +506,15 @@ class OpenAICompatibleProvider(ModelProvider):
                 res = await client.post(url, headers=headers, json=payload)
                 if res.status_code == 200:
                     break
-                detail = _extract_api_error_detail(res.text)
+                detail = _extract_api_error_detail(res.text, api_key=self.api_key)
+                safe_body = _sanitize_provider_error(res.text, api_key=self.api_key)
                 if res.status_code in (401, 403):
                     msg = (
                         f"{self.display_name} authentication failed (HTTP {res.status_code}): {detail}"
                         if detail
                         else f"{self.display_name} authentication failed (HTTP {res.status_code})."
                     )
+                    logger.warning("%s", msg)
                     raise ProviderAuthError(
                         msg,
                         provider=self.provider_id,
@@ -493,25 +533,32 @@ class OpenAICompatibleProvider(ModelProvider):
                         if detail
                         else f"{self.display_name} rate limit reached (HTTP 429)."
                     )
+                    logger.warning("%s", msg)
                     raise ProviderRateLimitError(
                         msg,
                         provider=self.provider_id,
                         status_code=429,
                     )
                 if res.status_code in (502, 503, 504):
+                    msg = f"{self.display_name} transient HTTP {res.status_code}: {safe_body}"
+                    logger.warning("%s", msg)
                     raise ProviderUnavailableError(
-                        f"{self.display_name} transient HTTP {res.status_code}: {res.text}",
+                        msg,
                         provider=self.provider_id,
                         status_code=res.status_code,
                     )
                 if 400 <= res.status_code < 500:
+                    msg = f"{self.display_name} error {res.status_code}: {safe_body}"
+                    logger.warning("%s", msg)
                     raise ProviderBadRequestError(
-                        f"{self.display_name} error {res.status_code}: {res.text}",
+                        msg,
                         provider=self.provider_id,
                         status_code=res.status_code,
                     )
+                msg = f"{self.display_name} error {res.status_code}: {safe_body}"
+                logger.warning("%s", msg)
                 raise ProviderUnavailableError(
-                    f"{self.display_name} error {res.status_code}: {res.text}",
+                    msg,
                     provider=self.provider_id,
                     status_code=res.status_code,
                 )
@@ -546,7 +593,9 @@ class OpenAICompatibleProvider(ModelProvider):
                 raise ProviderUnavailableError(f"{self.display_name} service unreachable.", provider=self.provider_id) from e
             if isinstance(e, httpx.TimeoutException):
                 raise ProviderTimeoutError(f"{self.display_name} timed out after {self.timeout}s.", provider=self.provider_id) from e
-            raise ProviderUnavailableError(f"{self.display_name} HTTP error: {e}", provider=self.provider_id) from e
+            safe_e = _sanitize_provider_error(str(e), api_key=self.api_key)
+            logger.warning("%s HTTP error: %s", self.display_name, safe_e)
+            raise ProviderUnavailableError(f"{self.display_name} HTTP error: {safe_e}", provider=self.provider_id) from None
 
     async def test_connection(self) -> Dict[str, object]:
         """Tests live authentication & endpoint reachability via GET /models (or minimal completion fallback)."""
@@ -565,7 +614,7 @@ class OpenAICompatibleProvider(ModelProvider):
                         "model_count": len(models),
                         "sample_models": models[:12],
                     }
-                detail = _extract_api_error_detail(resp.text)
+                detail = _extract_api_error_detail(resp.text, api_key=self.api_key)
                 if resp.status_code in (401, 403):
                     msg = (
                         f"Authentication failed (HTTP {resp.status_code}): {detail}"
@@ -618,7 +667,7 @@ class OpenAICompatibleProvider(ModelProvider):
                         "model_count": 1,
                         "sample_models": [self.model],
                     }
-                ping_detail = _extract_api_error_detail(ping_res.text)
+                ping_detail = _extract_api_error_detail(ping_res.text, api_key=self.api_key)
                 return {
                     "status": "offline",
                     "provider": self.provider_id,
@@ -630,12 +679,14 @@ class OpenAICompatibleProvider(ModelProvider):
                 "status": "offline",
                 "provider": self.provider_id,
                 "display_name": self.display_name,
-                "message": str(auth_err),
+                "message": _sanitize_provider_error(str(auth_err), api_key=self.api_key),
             }
         except Exception as exc:
+            safe_exc = _sanitize_provider_error(str(exc), api_key=self.api_key)
+            logger.warning("%s connection test error: %s", self.display_name, safe_exc)
             return {
                 "status": "offline",
                 "provider": self.provider_id,
                 "display_name": self.display_name,
-                "message": str(exc),
+                "message": safe_exc,
             }
