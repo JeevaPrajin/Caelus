@@ -751,6 +751,8 @@ class SQLiteMemoryStore:
             if self._conn is None:
                 raise RuntimeError("Database connection is closed.")
             cur = self._conn.cursor()
+            committed = False
+            tombstone_post_commit_err: Optional[Exception] = None
             try:
                 cur.execute("BEGIN IMMEDIATE;")
                 prev_row = cur.execute(
@@ -772,26 +774,40 @@ class SQLiteMemoryStore:
                     if vault_rel:
                         self._purge_kg_for_vault_rel_paths(cur, {vault_rel})
                     if self.tombstone_ledger is not None:
+                        from caelus.memory.tombstones import TombstoneIntegrityError
+
                         prev_content = str(prev_row["content"]) if prev_row else ""
-                        source_uri = str(prev_row["source_url"] or "") if prev_row else ""
-                        if not source_uri:
-                            source_uri = vault_rel
-                        self.tombstone_ledger.record_deletion(
-                            record_id=record_id,
-                            content=prev_content,
-                            source_uri=source_uri,
-                        )
+                        source_uri = (str(prev_row["source_url"] or "") if prev_row else "") or vault_rel
+                        try:
+                            self.tombstone_ledger.record_deletion(
+                                record_id=record_id,
+                                content=prev_content,
+                                source_uri=source_uri,
+                            )
+                        except TombstoneIntegrityError:
+                            raise
+                        except Exception as exc:
+                            # If the tombstone committed before anchor persistence failed, commit the
+                            # memory.db deletion so the tombstoned record cannot remain retrievable.
+                            if self.tombstone_ledger.is_tombstoned(record_id, prev_content):
+                                tombstone_post_commit_err = exc
+                            else:
+                                raise
                 cur.execute("COMMIT;")
+                committed = True
                 if changes > 0:
                     self._write_count += 1
                     if self._write_count >= self._checkpoint_interval:
                         self._sync_checkpoint()
+                if tombstone_post_commit_err is not None:
+                    raise tombstone_post_commit_err
                 return changes > 0
             except Exception:
-                try:
-                    cur.execute("ROLLBACK;")
-                except Exception:
-                    pass
+                if not committed:
+                    try:
+                        cur.execute("ROLLBACK;")
+                    except Exception:
+                        pass
                 raise
             finally:
                 cur.close()

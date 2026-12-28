@@ -3390,16 +3390,16 @@ class CaelusCoreService:
         rid = (record_id or "").strip()
         if not rid:
             raise ValueError("Memory record ID cannot be empty.")
-        recs = await self.memory_store.get_records_by_ids([rid])
-        rec = recs[0] if recs else None
         tomb_ledger = getattr(self, "tombstone_ledger", None)
-        if rec is not None and tomb_ledger is not None:
-            await asyncio.to_thread(
-                tomb_ledger.record_deletion,
-                rid,
-                rec.content,
-                getattr(rec, "source_url", None) or "",
-            )
+        store_has_tombstone_ledger = getattr(self.memory_store, "tombstone_ledger", None) is not None
+        if tomb_ledger is not None and not store_has_tombstone_ledger:
+            recs = await self.memory_store.get_records_by_ids([rid])
+            rec = recs[0] if recs else None
+            if rec is not None:
+                meta = getattr(rec, "metadata", None)
+                vault_rel = str(meta.get("vault_rel_path", "")) if isinstance(meta, dict) else ""
+                source_uri = (getattr(rec, "source_url", None) or "") or vault_rel
+                await asyncio.to_thread(tomb_ledger.record_deletion, rid, rec.content, source_uri)
         deleted = await self.memory_store.delete(rid)
         return {"record_id": rid, "deleted": bool(deleted)}
 
