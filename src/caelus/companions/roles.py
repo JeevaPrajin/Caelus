@@ -49,15 +49,15 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "read_file",
         "edit_file",
         "write_file",
-        "list_directory",
         "grep_search",
-        "glob_files",
         "powershell_exec",
-        "web_search",
         "run_build_tests",
+        "web_search",
+        "request_tools",
+        "list_directory",
+        "glob_files",
         "find_symbols",
         "get_file_outline",
-        "request_tools",
     ),
     "desktop": (
         "open_application",
@@ -67,9 +67,9 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "uia_click_mark",
         "uia_click_element",
         "uia_type_field",
+        "request_tools",
         "clipboard_read",
         "clipboard_write",
-        "request_tools",
     ),
     "research": (
         "search_obsidian_vault",
@@ -79,8 +79,8 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "http_fetch",
         "read_file",
         "write_obsidian_note",
-        "browser_navigate",
         "request_tools",
+        "browser_navigate",
     ),
     "research_files": (
         "list_directory",
@@ -90,21 +90,22 @@ _LOCAL_INTENT_PRIORITY: Dict[str, Tuple[str, ...]] = {
         "search_local_history",
         "web_search",
         "http_fetch",
-        "write_file",
         "request_tools",
+        "write_file",
     ),
     "default": (
         "list_directory",
         "read_file",
         "write_file",
         "edit_file",
+        "powershell_exec",
+        "run_build_tests",
+        "web_search",
+        "request_tools",
         "grep_search",
         "glob_files",
-        "powershell_exec",
-        "web_search",
         "search_local_history",
         "http_fetch",
-        "request_tools",
     ),
 }
 
@@ -127,7 +128,15 @@ def cap_tools_for_local_tier(
             return str(item.get("name") or fn.get("name") or "")
         return str(getattr(item, "name", "") or "")
 
-    indexed = list(enumerate(tools))
+    seen: set[str] = set()
+    indexed: List[Tuple[int, Any]] = []
+    for idx, item in enumerate(tools):
+        name = _tool_name(item)
+        if name and name in seen:
+            continue
+        if name:
+            seen.add(name)
+        indexed.append((idx, item))
     indexed.sort(key=lambda pair: (rank_map.get(_tool_name(pair[1]), len(rank_map)), pair[0]))
     return [item for _, item in indexed[:max_tools]]
 
