@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import ipaddress
 import json
 import math
+import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+
+from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.security.process_guard import CREATE_SUSPENDED, WindowsProcessGuard
+from caelus.types import JobProfile
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_TTS_TEXT_CHARS = 8_000
+_IO_CHUNK_BYTES = 65_536
+_STDERR_MAX_BYTES = 65_536
 _DIGITS_RE = re.compile(r"^\d+$")
 
 
@@ -161,11 +170,232 @@ class PiperTTSProvider:
         self.timeout_s = max(1.0, float(timeout_s))
         self._runner = runner
 
+    @staticmethod
+    def _terminate_job_handle(job_handle: int) -> None:
+        """Terminates all processes assigned to a Win32 Job Object handle."""
+        if sys.platform != "win32" or not job_handle:
+            return
+        try:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject(job_handle, 1)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_safe_bare_binary(cand: Path, cwd_resolved: Path, temp_resolved: Path) -> bool:
+        try:
+            if not cand.is_file():
+                return False
+            resolved = cand.resolve()
+        except OSError:
+            return False
+        if resolved.parent == cwd_resolved or resolved == temp_resolved or resolved.is_relative_to(temp_resolved):
+            return False
+        if sys.platform == "win32" and resolved.suffix.lower() != ".exe":
+            return False
+        return True
+
+    def _find_bare_binary_safely(self, raw: str) -> Optional[str]:
+        """Resolves a bare executable name without Windows CWD hijacking or script suffixes."""
+        cwd_resolved = Path.cwd().resolve()
+        temp_resolved = Path(tempfile.gettempdir()).resolve()
+
+        guard = WindowsProcessGuard(profile=JobProfile.PROFILE_B_BUILD)
+        trusted = guard._find_executable_in_trusted_path(raw)
+        if trusted is not None and self._is_safe_bare_binary(trusted, cwd_resolved, temp_resolved):
+            return str(trusted.resolve())
+
+        if sys.platform == "win32":
+            suffix = Path(raw).suffix.lower()
+            if suffix == ".exe":
+                names = (raw,)
+            elif suffix:
+                return None
+            else:
+                names = (f"{raw}.exe",)
+        else:
+            names = (raw,)
+
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            clean_entry = entry.strip()
+            if not clean_entry or clean_entry == ".":
+                continue
+            try:
+                p_dir = Path(clean_entry).resolve()
+            except OSError:
+                continue
+            if p_dir == cwd_resolved or p_dir == temp_resolved or p_dir.is_relative_to(temp_resolved):
+                continue
+            for name in names:
+                cand = p_dir / name
+                if self._is_safe_bare_binary(cand, cwd_resolved, temp_resolved):
+                    return str(cand.resolve())
+        return None
+
     def _resolve_binary(self) -> Optional[str]:
-        candidate = Path(self.binary_path)
-        if candidate.is_file():
-            return str(candidate)
-        return shutil.which(self.binary_path)
+        raw = self.binary_path.strip()
+        if not raw:
+            return None
+        if "/" in raw or "\\" in raw or Path(raw).is_absolute():
+            candidate = Path(raw)
+            return str(candidate.resolve()) if candidate.is_file() else None
+
+        if raw.lower() in ("piper", "piper.exe"):
+            home_bin = Path.home() / ".caelus" / "models" / "piper" / "bin"
+            pack_name = "piper.exe" if sys.platform == "win32" else "piper"
+            pack_bin = home_bin / pack_name
+            if pack_bin.is_file():
+                return str(pack_bin.resolve())
+        return self._find_bare_binary_safely(raw)
+
+    def _run_piper_subprocess(
+        self,
+        cmd: List[str],
+        stdin_bytes: bytes,
+        *,
+        env: Dict[str, str],
+        cwd: str,
+        timeout_s: float,
+        max_audio_bytes: int = MAX_AUDIO_BYTES,
+    ) -> Tuple[int, bytes, bytes]:
+        """Runs Piper with sanitized env, Win32 Job Object containment, timeout, and bounded pipes."""
+        guard: Optional[WindowsProcessGuard] = None
+        job_handle: Optional[int] = None
+        proc: Optional[subprocess.Popen[bytes]] = None
+        timer: Optional[threading.Timer] = None
+        timed_out_evt = threading.Event()
+        oversized_evt = threading.Event()
+
+        def _terminate_child() -> None:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            if job_handle:
+                self._terminate_job_handle(job_handle)
+
+        try:
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "env": env,
+                "cwd": cwd,
+            }
+            if sys.platform == "win32":
+                guard = WindowsProcessGuard(profile=JobProfile.PROFILE_B_BUILD)
+                job_handle = guard.init_job_object()
+                if not job_handle:
+                    raise RuntimeError("Failed to initialize Windows Job Object for Piper subprocess.")
+                popen_kwargs["creationflags"] = _CREATE_NO_WINDOW_FLAG | CREATE_SUSPENDED
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+
+            if sys.platform == "win32" and guard is not None and job_handle:
+                if not guard._assign_process_to_job(job_handle, proc.pid):
+                    _terminate_child()
+                    raise RuntimeError(f"Failed to assign Piper subprocess (PID {proc.pid}) to Windows Job Object.")
+                if not guard._resume_process_threads(proc.pid):
+                    _terminate_child()
+                    raise RuntimeError(f"Failed to resume Piper subprocess (PID {proc.pid}) after Job Object assignment.")
+
+            def _on_timeout() -> None:
+                timed_out_evt.set()
+                _terminate_child()
+
+            timer = threading.Timer(timeout_s, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            def _write_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    if stdin_bytes:
+                        proc.stdin.write(stdin_bytes)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            stderr_buf = bytearray()
+
+            def _drain_stderr() -> None:
+                if proc.stderr is None:
+                    return
+                try:
+                    while True:
+                        chunk = proc.stderr.read(_IO_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        remaining = _STDERR_MAX_BYTES - len(stderr_buf)
+                        if remaining > 0:
+                            stderr_buf.extend(chunk[:remaining])
+                except (OSError, ValueError):
+                    pass
+
+            stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stdin_thread.start()
+            stderr_thread.start()
+
+            stdout_buf = bytearray()
+            if proc.stdout is not None:
+                while True:
+                    read_size = min(_IO_CHUNK_BYTES, max(1, max_audio_bytes - len(stdout_buf) + 1))
+                    chunk = proc.stdout.read(read_size)
+                    if not chunk:
+                        break
+                    if len(stdout_buf) + len(chunk) > max_audio_bytes:
+                        oversized_evt.set()
+                        _terminate_child()
+                        break
+                    stdout_buf.extend(chunk)
+
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=max(0.5, min(timeout_s, 2.0)))
+                except subprocess.TimeoutExpired:
+                    _terminate_child()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+            stdin_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+
+            if timed_out_evt.is_set():
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
+            if oversized_evt.is_set():
+                raise RuntimeError(f"Piper audio output exceeds maximum size ({max_audio_bytes} bytes).")
+            return (proc.returncode if proc.returncode is not None else -1, bytes(stdout_buf), bytes(stderr_buf))
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if proc is not None:
+                if proc.poll() is None:
+                    _terminate_child()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
+            if guard is not None:
+                guard.close()
 
     def is_available(self) -> bool:
         if not self.model_path or not Path(self.model_path).is_file():
@@ -196,21 +426,38 @@ class PiperTTSProvider:
         if abs(speed_f - 1.0) > 1e-3:
             cmd.extend(["--length_scale", f"{1.0 / speed_f:.3f}"])
 
-        run_kwargs: Dict[str, Any] = {
-            "input": clean_text.encode("utf-8"),
-            "capture_output": True,
-            "timeout": self.timeout_s,
-            "check": False,
-        }
-        if sys.platform == "win32":
-            run_kwargs["creationflags"] = _CREATE_NO_WINDOW_FLAG
+        safe_env = WindowsProcessGuard(profile=JobProfile.PROFILE_B_BUILD).build_sanitized_env()
+        safe_cwd = str(Path(self.model_path).resolve().parent)
+        stdin_bytes = clean_text.encode("utf-8")
 
-        runner = self._runner or subprocess.run
-        proc = runner(cmd, **run_kwargs)
-        if proc.returncode != 0:
-            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:500]
-            raise RuntimeError(f"Piper exited with code {proc.returncode}: {err}")
-        raw_out = proc.stdout or b""
+        if self._runner is not None:
+            run_kwargs: Dict[str, Any] = {
+                "input": stdin_bytes,
+                "capture_output": True,
+                "timeout": self.timeout_s,
+                "check": False,
+                "env": safe_env,
+                "cwd": safe_cwd,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = _CREATE_NO_WINDOW_FLAG
+            proc = self._runner(cmd, **run_kwargs)
+            returncode = proc.returncode
+            raw_out = proc.stdout or b""
+            raw_err = proc.stderr or b""
+        else:
+            returncode, raw_out, raw_err = self._run_piper_subprocess(
+                cmd,
+                stdin_bytes,
+                env=safe_env,
+                cwd=safe_cwd,
+                timeout_s=self.timeout_s,
+                max_audio_bytes=MAX_AUDIO_BYTES,
+            )
+
+        if returncode != 0:
+            err = scrub_secrets_from_string(raw_err.decode("utf-8", errors="replace").strip())[:500]
+            raise RuntimeError(f"Piper exited with code {returncode}: {err}")
         if len(raw_out) > MAX_AUDIO_BYTES:
             raise RuntimeError(f"Piper audio output exceeds maximum size ({MAX_AUDIO_BYTES} bytes).")
         audio = bytes(raw_out)

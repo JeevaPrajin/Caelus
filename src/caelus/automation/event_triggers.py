@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
+import math
 import re
 import threading
 import time
+
+try:
+    from re import _parser as _sre_parse
+except ImportError:  # pragma: no cover
+    import sre_parse as _sre_parse  # type: ignore[no-redef]
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,7 +157,20 @@ def detect_clipboard_stack_trace(
 _MAX_PATTERN_CHARS = 256
 _MAX_TITLE_CHARS = 512
 _MAX_APP_CHARS = 128
+_MAX_RAW_REDACT_CHARS = 16_384
+_MAX_REGEX_DEPTH = 32
+_MAX_WILDCARD_UNBOUNDED_REPEATS = 2
+_MAX_TOTAL_UNBOUNDED_REPEATS = 6
 _PLACEHOLDER_RE = re.compile(r"\{(summary|source_app|window_title|kind)\}")
+_REPEAT_OPS: frozenset[Any] = frozenset(
+    op
+    for op in (
+        _sre_parse.MAX_REPEAT,
+        _sre_parse.MIN_REPEAT,
+        getattr(_sre_parse, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
 
 
 def scan_directory_drops(
@@ -199,14 +219,98 @@ def scan_directory_drops(
     return events, updated_known
 
 
+def _subpattern_has_wildcard_or_negated(parsed: Any, depth: int = 0) -> bool:
+    """Checks whether a parsed regex subpattern contains ANY, NOT_LITERAL, or a negated class."""
+    if depth > _MAX_REGEX_DEPTH:
+        return True
+    for op, av in parsed:
+        if op in (_sre_parse.ANY, _sre_parse.NOT_LITERAL):
+            return True
+        if op == _sre_parse.IN and av and av[0][0] == _sre_parse.NEGATE:
+            return True
+        if op in _REPEAT_OPS and _subpattern_has_wildcard_or_negated(av[2], depth + 1):
+            return True
+        if op == _sre_parse.SUBPATTERN and _subpattern_has_wildcard_or_negated(av[3], depth + 1):
+            return True
+        if op == _sre_parse.BRANCH and any(_subpattern_has_wildcard_or_negated(b, depth + 1) for b in av[1]):
+            return True
+        if op in (_sre_parse.ASSERT, _sre_parse.ASSERT_NOT) and _subpattern_has_wildcard_or_negated(av[1], depth + 1):
+            return True
+        if op == _sre_parse.GROUPREF_EXISTS:
+            if _subpattern_has_wildcard_or_negated(av[1], depth + 1):
+                return True
+            if av[2] is not None and _subpattern_has_wildcard_or_negated(av[2], depth + 1):
+                return True
+    return False
+
+
+def _walk_regex_ast(
+    parsed: Any,
+    in_repeat: bool,
+    in_assert: bool,
+    depth: int,
+    counts: List[int],
+) -> bool:
+    """Returns True if the parsed regex AST contains ReDoS-prone constructs."""
+    if depth > _MAX_REGEX_DEPTH:
+        return True
+    for op, av in parsed:
+        if op in _REPEAT_OPS:
+            _, max_val, sub = av
+            if in_repeat or (in_assert and max_val > 1):
+                return True
+            if max_val == _sre_parse.MAXREPEAT:
+                counts[0] += 1
+                if _subpattern_has_wildcard_or_negated(sub, depth + 1):
+                    counts[1] += 1
+                if counts[0] > _MAX_TOTAL_UNBOUNDED_REPEATS or counts[1] > _MAX_WILDCARD_UNBOUNDED_REPEATS:
+                    return True
+            if _walk_regex_ast(sub, in_repeat or (max_val > 1), in_assert, depth + 1, counts):
+                return True
+        elif op == _sre_parse.BRANCH:
+            if in_repeat:
+                return True
+            if any(_walk_regex_ast(b, in_repeat, in_assert, depth + 1, counts) for b in av[1]):
+                return True
+        elif op in (_sre_parse.GROUPREF, _sre_parse.GROUPREF_EXISTS):
+            return True
+        elif op in (_sre_parse.ASSERT, _sre_parse.ASSERT_NOT):
+            if _walk_regex_ast(av[1], in_repeat, True, depth + 1, counts):
+                return True
+        elif op == _sre_parse.SUBPATTERN:
+            if _walk_regex_ast(av[3], in_repeat, in_assert, depth + 1, counts):
+                return True
+    return False
+
+
+def _is_unsafe_regex(pat: str) -> bool:
+    """Rejects nested quantifiers, repeated alternation, backreferences, and unbounded repeat floods."""
+    try:
+        parsed = _sre_parse.parse(pat)
+    except Exception:
+        return True
+    return _walk_regex_ast(parsed, False, False, 0, [0, 0])
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_safe_pattern(pat: str) -> Optional[re.Pattern[str]]:
+    """Compiles a regex only if it passes static ReDoS AST screening."""
+    if _is_unsafe_regex(pat):
+        return None
+    try:
+        return re.compile(pat, re.IGNORECASE)
+    except re.error:
+        return None
+
+
 def _matches_pattern(pattern: str, text: str) -> bool:
     pat = (pattern or "").strip()[:_MAX_PATTERN_CHARS]
     if not pat:
         return True
-    try:
-        return re.search(pat, text, re.IGNORECASE) is not None
-    except re.error:
-        return pat.lower() in text.lower()
+    compiled = _compile_safe_pattern(pat)
+    if compiled is not None:
+        return compiled.search(text) is not None
+    return pat.lower() in text.lower()
 
 
 def _render_prompt_template(template: str, fields: dict[str, str]) -> str:
@@ -239,9 +343,9 @@ class EventTriggerEngine:
         if self.privacy_filter.is_blocked(event.source_app, event.window_title):
             return []
 
-        clean_app = self.privacy_filter.redact(str(event.source_app or "")[:_MAX_APP_CHARS])
-        clean_title = self.privacy_filter.redact(str(event.window_title or "")[:_MAX_TITLE_CHARS])
-        clean_summary = self.privacy_filter.redact(str(event.summary or "")[:_MAX_SUMMARY_CHARS])
+        clean_app = self.privacy_filter.redact(str(event.source_app or "")[:_MAX_RAW_REDACT_CHARS])[:_MAX_APP_CHARS]
+        clean_title = self.privacy_filter.redact(str(event.window_title or "")[:_MAX_RAW_REDACT_CHARS])[:_MAX_TITLE_CHARS]
+        clean_summary = self.privacy_filter.redact(str(event.summary or "")[:_MAX_RAW_REDACT_CHARS])[:_MAX_SUMMARY_CHARS]
         clean_event = OSEvent(
             kind=event.kind,
             source_app=clean_app,
@@ -257,30 +361,37 @@ class EventTriggerEngine:
             "window_title": clean_title,
             "kind": clean_event.kind,
         }
+        with self._lock:
+            rules_snapshot = list(self.rules)
+
+        matched_rules = [
+            rule
+            for rule in rules_snapshot
+            if rule.enabled and rule.event_kind == clean_event.kind and _matches_pattern(rule.pattern, match_haystack)
+        ]
+
         actions: List[TriggeredAction] = []
         with self._lock:
             now = float(self._clock())
-            for rule in self.rules:
-                if not rule.enabled or rule.event_kind != clean_event.kind:
-                    continue
-                if not _matches_pattern(rule.pattern, match_haystack):
-                    continue
-                cooldown = max(0.0, float(rule.cooldown_seconds))
+            for rule in matched_rules:
+                cooldown_raw = float(rule.cooldown_seconds)
+                cooldown = max(0.0, cooldown_raw) if math.isfinite(cooldown_raw) else 60.0
                 last = self._last_fired.get(rule.rule_id)
                 if last is not None and (now - last) < cooldown:
                     continue
                 prompt = _render_prompt_template(rule.prompt_template, fields)
                 self._last_fired[rule.rule_id] = now
-                action = TriggeredAction(
-                    rule_id=rule.rule_id,
-                    rule_name=rule.name,
-                    companion_id=rule.companion_id,
-                    role_id=rule.role_id,
-                    prompt=prompt,
-                    event=clean_event,
-                    timestamp_utc=_utc_now_iso(),
+                actions.append(
+                    TriggeredAction(
+                        rule_id=rule.rule_id,
+                        rule_name=rule.name,
+                        companion_id=rule.companion_id,
+                        role_id=rule.role_id,
+                        prompt=prompt,
+                        event=clean_event,
+                        timestamp_utc=_utc_now_iso(),
+                    )
                 )
-                actions.append(action)
 
         if self._on_trigger is not None:
             for action in actions:
