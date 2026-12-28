@@ -561,9 +561,15 @@ export default function App() {
   };
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef(false);
+  isGeneratingRef.current = isGenerating;
 
   // Security Clearance Modal Queue & Shadow Rules State
   const [approvalQueue, setApprovalQueue] = useState<ApprovalRequest[]>([]);
+  const approvalQueueRef = useRef<ApprovalRequest[]>([]);
+  useEffect(() => {
+    approvalQueueRef.current = approvalQueue;
+  }, [approvalQueue]);
   const approvalRequest = approvalQueue[0] || null;
   const [shadowRules, setShadowRules] = useState<ShadowRuleItem[]>([]);
 
@@ -572,6 +578,7 @@ export default function App() {
     let unlistenNav: (() => void) | undefined;
     let unlistenFam: (() => void) | undefined;
     let unlistenApproval: (() => void) | undefined;
+    let unlistenApprovalResolved: (() => void) | undefined;
     let unlistenDaemonEvt: (() => void) | undefined;
     let unlistenPinBtw: (() => void) | undefined;
     let unlistenAbort: (() => void) | undefined;
@@ -649,17 +656,45 @@ export default function App() {
               timeout_sec: p.timeout_sec,
               requires_double_confirmation: !!p.requires_double_confirmation,
             };
-            setApprovalQueue((prev) =>
-              prev.some((q) => q.id === mappedReq.id) ? prev : [...prev, mappedReq],
-            );
+            setApprovalQueue((prev) => {
+              if (prev.some((q) => q.id === mappedReq.id)) return prev;
+              const next = [...prev, mappedReq];
+              approvalQueueRef.current = next;
+              return next;
+            });
             setCompanionState("APPROVAL");
           });
           if (cancelled) { u3(); return; }
           unlistenApproval = u3;
 
+          const uApprovalResolved = await listen<{ id?: string; request_id?: string }>(
+            "caelus://approval-resolved",
+            (e) => {
+              const resolvedId = String(e.payload?.id || e.payload?.request_id || "").trim();
+              if (!resolvedId) return;
+              const prevSnapshot = approvalQueueRef.current;
+              const hadItem = prevSnapshot.some((item) => item.id === resolvedId);
+              const nextSnapshot = prevSnapshot.filter((item) => item.id !== resolvedId);
+              approvalQueueRef.current = nextSnapshot;
+              setApprovalQueue((prev) => {
+                const next = prev.filter((item) => item.id !== resolvedId);
+                approvalQueueRef.current = next;
+                return next;
+              });
+              if (hadItem && nextSnapshot.length === 0) {
+                setCompanionState((prev) =>
+                  prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev,
+                );
+              }
+            },
+          );
+          if (cancelled) { uApprovalResolved(); return; }
+          unlistenApprovalResolved = uApprovalResolved;
+
           const uAbort = await listen("caelus://emergency-abort", () => {
             turnCancelledRef.current = true;
             setIsGenerating(false);
+            approvalQueueRef.current = [];
             setApprovalQueue([]);
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency UIA abort triggered (Ctrl+Alt+Esc).");
@@ -716,7 +751,9 @@ export default function App() {
               });
               setApprovalQueue((prev) => {
                 const existing = new Set(prev.map((x) => x.id));
-                return [...prev, ...mapped.filter((m) => !existing.has(m.id))];
+                const next = [...prev, ...mapped.filter((m) => !existing.has(m.id))];
+                approvalQueueRef.current = next;
+                return next;
               });
               setCompanionState("APPROVAL");
             })
@@ -756,6 +793,7 @@ export default function App() {
       if (unlistenNav) unlistenNav();
       if (unlistenFam) unlistenFam();
       if (unlistenApproval) unlistenApproval();
+      if (unlistenApprovalResolved) unlistenApprovalResolved();
       if (unlistenDaemonEvt) unlistenDaemonEvt();
       if (unlistenPinBtw) unlistenPinBtw();
       if (unlistenAbort) unlistenAbort();

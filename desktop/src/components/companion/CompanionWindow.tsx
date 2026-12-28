@@ -34,6 +34,58 @@ export interface CompanionMessage {
   isInterrupted?: boolean;
 }
 
+export interface PendingApproval {
+  id: string;
+  toolName: string;
+  reason: string;
+  requiresDoubleConfirm: boolean;
+}
+
+export const APPROVAL_ARM_DELAY_MS = 500;
+
+export function extractResolvedApprovalId(
+  payload: { id?: string; request_id?: string } | null | undefined,
+): string {
+  return String(payload?.id || payload?.request_id || "").trim();
+}
+
+export function enqueuePendingApproval(
+  queue: PendingApproval[],
+  nextItem: PendingApproval,
+): { queue: PendingApproval[]; replaced: boolean; becameHead: boolean } {
+  const idx = queue.findIndex((item) => item.id === nextItem.id);
+  if (idx >= 0) {
+    return {
+      queue: queue.map((item, i) => (i === idx ? nextItem : item)),
+      replaced: true,
+      becameHead: false,
+    };
+  }
+  return {
+    queue: [...queue, nextItem],
+    replaced: false,
+    becameHead: queue.length === 0,
+  };
+}
+
+export function removePendingApproval(
+  queue: PendingApproval[],
+  targetId: string,
+): { queue: PendingApproval[]; removed: boolean; removedHead: boolean } {
+  if (!targetId) {
+    return { queue, removed: false, removedHead: false };
+  }
+  const idx = queue.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    return { queue, removed: false, removedHead: false };
+  }
+  return {
+    queue: queue.filter((item) => item.id !== targetId),
+    removed: true,
+    removedHead: idx === 0,
+  };
+}
+
 export const CompanionWindow: React.FC = () => {
   const [mode, setMode] = useState<"expanded" | "minimal">("minimal");
   const [characterFamily, setCharacterFamily] = useState<CharacterFamily>(() => {
@@ -46,13 +98,11 @@ export const CompanionWindow: React.FC = () => {
     return "satura";
   });
   const [companionState, setCompanionState] = useState<CompanionVisualState>("IDLE");
-  const [pendingApproval, setPendingApproval] = useState<{
-    id: string;
-    toolName: string;
-    reason: string;
-    requiresDoubleConfirm: boolean;
-  } | null>(null);
+  const [approvalQueue, setApprovalQueue] = useState<PendingApproval[]>([]);
+  const pendingApproval = approvalQueue[0] ?? null;
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [armedApprovalId, setArmedApprovalId] = useState<string | null>(null);
+  const approvalArmed = pendingApproval !== null && armedApprovalId === pendingApproval.id;
   const [liveStatusText, setLiveStatusText] = useState<string>("");
   const [speechBubbleText, setSpeechBubbleText] = useState(
     "CAELUS Core operational. Tactical quantum runtime online."
@@ -94,10 +144,23 @@ export const CompanionWindow: React.FC = () => {
   const activeRequestIdRef = useRef<number>(0);
   const isGeneratingRef = useRef<boolean>(false);
   isGeneratingRef.current = isGenerating;
-  const pendingApprovalRef = useRef(pendingApproval);
-  pendingApprovalRef.current = pendingApproval;
+  const approvalQueueRef = useRef<PendingApproval[]>([]);
+  const armedApprovalIdRef = useRef<string | null>(null);
   const characterFamilyRef = useRef<CharacterFamily>(characterFamily);
   characterFamilyRef.current = characterFamily;
+
+  // Anti-clickjacking 500ms arm delay for inline orb approval buttons (re-arms on each head ID)
+  useEffect(() => {
+    armedApprovalIdRef.current = null;
+    setArmedApprovalId(null);
+    const activeId = pendingApproval?.id;
+    if (!activeId) return;
+    const timer = window.setTimeout(() => {
+      armedApprovalIdRef.current = activeId;
+      setArmedApprovalId(activeId);
+    }, APPROVAL_ARM_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingApproval?.id]);
 
   const markActivity = () => {
     lastActivityRef.current = Date.now();
@@ -274,31 +337,57 @@ export const CompanionWindow: React.FC = () => {
             const toolName = String(p.tool_name || "workspace action");
             const reason = String(p.explanation || "Interactive authorization required.");
             const requiresDoubleConfirm = Boolean(p.requires_double_confirmation);
-            const nextApproval = { id, toolName, reason, requiresDoubleConfirm };
+            const nextApproval: PendingApproval = { id, toolName, reason, requiresDoubleConfirm };
             markActivity();
-            pendingApprovalRef.current = nextApproval;
-            setPendingApproval(nextApproval);
-            setApprovalBusy(false);
+            const enqueued = enqueuePendingApproval(approvalQueueRef.current, nextApproval);
+            approvalQueueRef.current = enqueued.queue;
+            setApprovalQueue((prev) => {
+              const next = enqueuePendingApproval(prev, nextApproval).queue;
+              approvalQueueRef.current = next;
+              return next;
+            });
+            if (enqueued.becameHead) {
+              setApprovalBusy(false);
+            }
+            if (enqueued.queue[0]?.id === id) {
+              setSpeechBubbleText(`Approval required: ${toolName}`);
+            }
             setPromptPillOpen(true);
             setPillView("response");
             setCompanionState("APPROVAL");
-            setSpeechBubbleText(`Approval required: ${toolName}`);
             if (requiresDoubleConfirm) {
               import("@tauri-apps/api/core")
                 .then(({ invoke }) => invoke("focus_main_dashboard"))
                 .catch(() => {});
             }
           });
-          await reg<{ id?: string }>("caelus://approval-resolved", (event) => {
-            const resolvedId = event.payload?.id;
-            const currentId = pendingApprovalRef.current?.id;
-            if (currentId && resolvedId && currentId !== resolvedId) return;
-            pendingApprovalRef.current = null;
-            setPendingApproval((prev) => (!prev || !resolvedId || prev.id === resolvedId ? null : prev));
-            setApprovalBusy(false);
-            setCompanionState((prev) =>
-              prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev
-            );
+          await reg<{ id?: string; request_id?: string }>("caelus://approval-resolved", (event) => {
+            const resolvedId = extractResolvedApprovalId(event.payload);
+            if (!resolvedId) return;
+            const res = removePendingApproval(approvalQueueRef.current, resolvedId);
+            if (!res.removed) return;
+            approvalQueueRef.current = res.queue;
+            setApprovalQueue((prev) => {
+              const next = removePendingApproval(prev, resolvedId).queue;
+              approvalQueueRef.current = next;
+              return next;
+            });
+            if (res.removedHead) {
+              armedApprovalIdRef.current = null;
+              setArmedApprovalId(null);
+              setApprovalBusy(false);
+              const nextHead = res.queue[0];
+              if (nextHead) {
+                setPromptPillOpen(true);
+                setPillView("response");
+                setCompanionState("APPROVAL");
+                setSpeechBubbleText(`Approval required: ${nextHead.toolName}`);
+              } else {
+                setCompanionState((prev) =>
+                  prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev
+                );
+              }
+            }
           });
           await reg<{ quarantine_mode?: boolean; quarantine_reason?: string }>("caelus://quarantine", (event) => {
             if (event.payload?.quarantine_mode) {
@@ -311,7 +400,12 @@ export const CompanionWindow: React.FC = () => {
           await reg("caelus://emergency-abort", () => {
             activeRequestIdRef.current += 1;
             isGeneratingRef.current = false;
+            approvalQueueRef.current = [];
+            armedApprovalIdRef.current = null;
             setIsGenerating(false);
+            setApprovalQueue([]);
+            setArmedApprovalId(null);
+            setApprovalBusy(false);
             setLiveStatusText("");
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency abort triggered (Ctrl+Alt+Esc).");
@@ -726,28 +820,52 @@ export const CompanionWindow: React.FC = () => {
   };
 
   const handleOrbApproval = async (decision: "allow_once" | "deny") => {
-    if (!pendingApproval || approvalBusy) return;
-    if (decision === "allow_once" && pendingApproval.requiresDoubleConfirm) return;
-    const target = pendingApproval;
+    const target = approvalQueueRef.current[0] ?? pendingApproval;
+    if (!target || approvalBusy) return;
+    if (armedApprovalIdRef.current !== target.id) return;
+    if (decision === "allow_once" && target.requiresDoubleConfirm) return;
+    const reqId = target.id;
     setApprovalBusy(true);
     try {
       if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
         const { invoke } = await import("@tauri-apps/api/core");
         await invoke("submit_security_approval", {
-          id: target.id,
+          id: reqId,
           decision,
           approved: decision === "allow_once",
           doubleConfirmed: false,
         });
       }
-      pendingApprovalRef.current = null;
-      setPendingApproval((prev) => (prev?.id === target.id ? null : prev));
+      const res = removePendingApproval(approvalQueueRef.current, reqId);
+      approvalQueueRef.current = res.queue;
+      setApprovalQueue((prev) => {
+        const next = removePendingApproval(prev, reqId).queue;
+        approvalQueueRef.current = next;
+        return next;
+      });
+      if (res.removedHead) {
+        armedApprovalIdRef.current = null;
+        setArmedApprovalId(null);
+      }
       setApprovalBusy(false);
-      setLiveStatusText(
-        decision === "allow_once"
-          ? `Approved ${target.toolName}...`
-          : `Denied ${target.toolName}`
-      );
+      if (res.removed) {
+        const nextHead = res.queue[0];
+        if (nextHead) {
+          setPromptPillOpen(true);
+          setPillView("response");
+          setCompanionState("APPROVAL");
+          setSpeechBubbleText(`Approval required: ${nextHead.toolName}`);
+        } else {
+          setLiveStatusText(
+            decision === "allow_once"
+              ? `Approved ${target.toolName}...`
+              : `Denied ${target.toolName}`
+          );
+          setCompanionState((prev) =>
+            prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev
+          );
+        }
+      }
     } catch (err) {
       setSpeechBubbleText(`Approval failed: ${String(err)}`);
       setApprovalBusy(false);
@@ -941,7 +1059,7 @@ export const CompanionWindow: React.FC = () => {
                     <div className="pill-approval-bar">
                       <div className="pill-approval-info">
                         <div className="pill-approval-title">
-                          Approval required: {pendingApproval.toolName}
+                          Approval required{approvalQueue.length > 1 ? ` (1/${approvalQueue.length})` : ""}: {pendingApproval.toolName}
                         </div>
                         <div className="pill-approval-reason">{pendingApproval.reason}</div>
                       </div>
@@ -961,7 +1079,7 @@ export const CompanionWindow: React.FC = () => {
                             <button
                               type="button"
                               className="pill-approval-btn deny"
-                              disabled={approvalBusy}
+                              disabled={approvalBusy || !approvalArmed}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleOrbApproval("deny");
@@ -975,7 +1093,7 @@ export const CompanionWindow: React.FC = () => {
                             <button
                               type="button"
                               className="pill-approval-btn approve"
-                              disabled={approvalBusy}
+                              disabled={approvalBusy || !approvalArmed}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleOrbApproval("allow_once");
@@ -986,7 +1104,7 @@ export const CompanionWindow: React.FC = () => {
                             <button
                               type="button"
                               className="pill-approval-btn deny"
-                              disabled={approvalBusy}
+                              disabled={approvalBusy || !approvalArmed}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleOrbApproval("deny");
