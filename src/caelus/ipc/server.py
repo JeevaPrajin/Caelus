@@ -372,7 +372,6 @@ class NamedPipeServer:
         self._lock = threading.Lock()
         self._p_sd: Optional[ctypes.c_void_p] = None
         self._sa: Optional[SECURITY_ATTRIBUTES] = None
-        self._init_security_descriptor()
         self._register_approval_handler()
         if hasattr(self.core_service, "register_event_sink"):
             self.core_service.register_event_sink(self.push_event)
@@ -604,24 +603,58 @@ class NamedPipeServer:
                 pass
         return True
 
+    def _free_security_descriptor(self) -> None:
+        """Frees any allocated security descriptor and clears both _p_sd and _sa."""
+        p_sd = self._p_sd
+        self._p_sd = None
+        self._sa = None
+        if kernel32 and p_sd:
+            try:
+                kernel32.LocalFree(p_sd)
+            except Exception:
+                logger.debug("LocalFree failed for security descriptor.", exc_info=True)
+
     def _init_security_descriptor(self) -> None:
         """Constructs a SECURITY_ATTRIBUTES descriptor granting GRGW to current user SID."""
+        self._free_security_descriptor()
         if advapi32 is None:
+            if sys.platform == "win32":
+                logger.error("advapi32 is unavailable; refusing to bind Named Pipe without DACL.")
+                raise RuntimeError("advapi32 is unavailable; cannot compile Named Pipe security descriptor.")
             return
 
         p_sd = ctypes.c_void_p()
-        sddl = f"D:(D;;GA;;;AN)(A;;GRGW;;;{self.user_sid})"
-        # SDDL_REVISION_1 = 1
-        res = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(p_sd), None)
-        if res and p_sd.value:
-            self._p_sd = p_sd
-            sa = SECURITY_ATTRIBUTES()
-            sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
-            sa.lpSecurityDescriptor = p_sd
-            sa.bInheritHandle = False
-            self._sa = sa
-        else:
-            logger.warning("Could not compile security descriptor for SID %s; using default", self.user_sid)
+        try:
+            sddl = f"D:(D;;GA;;;AN)(A;;GRGW;;;{self.user_sid})"
+            # SDDL_REVISION_1 = 1
+            res = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl, 1, ctypes.byref(p_sd), None
+            )
+            err = ctypes.get_last_error() if not res else 0
+        except Exception as exc:
+            self._p_sd = None
+            self._sa = None
+            logger.error("Failed compiling security descriptor for SID %s: %s", self.user_sid, exc)
+            raise RuntimeError(f"Failed to compile Named Pipe security descriptor: {exc}") from exc
+
+        if not res or not p_sd.value:
+            self._p_sd = None
+            self._sa = None
+            logger.error(
+                "Could not compile security descriptor for SID %s (winerror=%s); refusing to bind pipe.",
+                self.user_sid,
+                err,
+            )
+            raise RuntimeError(
+                f"Could not compile Named Pipe security descriptor for SID {self.user_sid} (error {err})."
+            )
+
+        self._p_sd = p_sd
+        sa = SECURITY_ATTRIBUTES()
+        sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+        sa.lpSecurityDescriptor = p_sd
+        sa.bInheritHandle = False
+        self._sa = sa
 
     def _submit_rpc(self, fn: Any) -> None:
         if self._running:
@@ -634,7 +667,12 @@ class NamedPipeServer:
         if self._running:
             return
         self._stopped = False
-        self._ensure_loop()
+        self._init_security_descriptor()
+        try:
+            self._ensure_loop()
+        except Exception:
+            self._free_security_descriptor()
+            raise
         self._running = True
         self._listener_thread = threading.Thread(target=self._listener_loop, daemon=True, name="CaelusPipeListener")
         self._listener_thread.start()
@@ -643,6 +681,7 @@ class NamedPipeServer:
     def stop(self) -> None:
         """Stops the listener, cancels active turns/approvals, and disconnects all clients."""
         if not self._running:
+            self._free_security_descriptor()
             return
         self._running = False
         self._stopped = True
@@ -705,22 +744,25 @@ class NamedPipeServer:
         except Exception:
             pass
 
-        if kernel32 and self._p_sd:
-            try:
-                kernel32.LocalFree(self._p_sd)
-            except Exception:
-                pass
-            self._p_sd = None
+        self._free_security_descriptor()
 
         logger.info("NamedPipeServer stopped cleanly.")
 
     def _listener_loop(self) -> None:
         """Accepts incoming client connections and spawns worker threads."""
+        if self._sa is None:
+            logger.error("Refusing to bind Named Pipe without a compiled security descriptor.")
+            raise RuntimeError("Security descriptor must be initialized before creating Named Pipe.")
+
         open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
         pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
 
         while self._running:
-            sa_ptr = ctypes.byref(self._sa) if self._sa is not None else None
+            sa = self._sa
+            if sa is None:
+                logger.error("Refusing to bind Named Pipe without a compiled security descriptor.")
+                raise RuntimeError("Security descriptor cleared while Named Pipe listener is running.")
+            sa_ptr = ctypes.byref(sa)
             h_pipe = kernel32.CreateNamedPipeW(
                 self.pipe_name,
                 open_mode,

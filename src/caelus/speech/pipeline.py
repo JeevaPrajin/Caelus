@@ -152,30 +152,30 @@ class VoicePipeline:
         try:
             while True:
                 chunk = await self._audio_queue.get()
-                if chunk is None:
-                    self._audio_queue.task_done()
-                    break
-                self._is_playing_audio = True
-                if self.on_playback_start:
-                    try:
-                        if asyncio.iscoroutinefunction(self.on_playback_start):
-                            await self.on_playback_start()
-                        else:
-                            self.on_playback_start()
-                    except Exception:
-                        pass
-                if self.bridge and hasattr(self.bridge, "companion_state_changed"):
-                    try:
-                        self.bridge.companion_state_changed.emit("speaking")
-                    except Exception:
-                        pass
                 try:
-                    await self._play_audio_chunk(chunk)
-                except Exception:
-                    pass
+                    if chunk is None:
+                        break
+                    self._is_playing_audio = True
+                    if self.on_playback_start:
+                        try:
+                            if asyncio.iscoroutinefunction(self.on_playback_start):
+                                await self.on_playback_start()
+                            else:
+                                self.on_playback_start()
+                        except Exception as exc:
+                            logger.warning("on_playback_start callback failed: %s", exc)
+                    if self.bridge and hasattr(self.bridge, "companion_state_changed"):
+                        try:
+                            self.bridge.companion_state_changed.emit("speaking")
+                        except Exception as exc:
+                            logger.warning("companion_state_changed('speaking') emit failed: %s", exc)
+                    try:
+                        await self._play_audio_chunk(chunk)
+                    except Exception as exc:
+                        logger.warning("Audio chunk playback failed: %s", exc)
                 finally:
                     self._audio_queue.task_done()
-                    if self._audio_queue.empty():
+                    if chunk is not None and self._audio_queue.empty():
                         self._is_playing_audio = False
                         loop = asyncio.get_running_loop()
                         await loop.run_in_executor(None, self._close_output_stream_locked)
@@ -185,8 +185,8 @@ class VoicePipeline:
                                     await self.on_playback_end()
                                 else:
                                     self.on_playback_end()
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("on_playback_end callback failed: %s", exc)
         except asyncio.CancelledError:
             self._is_playing_audio = False
 
