@@ -1270,154 +1270,370 @@ async fn preview_obsidian_vault(path: String) -> Result<serde_json::Value, Strin
     .map_err(|e| format!("preview_obsidian_vault join error: {e}"))
 }
 
-#[tauri::command]
-async fn list_obsidian_notes(vault_path: String) -> Result<serde_json::Value, String> {
-    let trimmed = vault_path.trim().to_string();
-    if trimmed.is_empty() {
-        return Ok(serde_json::json!({ "notes": [] }));
+const MAX_OBSIDIAN_NOTE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn extract_nonempty_vault_path(raw: Option<&str>) -> Option<std::path::PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = std::path::PathBuf::from(&trimmed);
-        if !root.is_dir() {
-            return serde_json::json!({ "notes": [], "error": "Vault folder not found" });
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+fn extract_obsidian_vault_from_config_json(val: &serde_json::Value) -> Option<std::path::PathBuf> {
+    extract_nonempty_vault_path(
+        val.get("obsidian")
+            .and_then(|o| o.get("vault_path"))
+            .and_then(|v| v.as_str()),
+    )
+}
+
+fn resolve_authorized_obsidian_vault(client: &Arc<CaelusIpcClient>) -> Option<std::path::PathBuf> {
+    let candidate = if client.probe_pipe_exists() {
+        match client.call_rpc_with_timeouts(
+            "caelus.get_obsidian_status",
+            serde_json::json!({}),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(1500),
+        ) {
+            Ok(val) => extract_nonempty_vault_path(val.get("vault_path").and_then(|v| v.as_str())),
+            Err(_) => {
+                let raw = std::fs::read_to_string(get_caelus_config_path()).ok()?;
+                let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+                extract_obsidian_vault_from_config_json(&val)
+            }
         }
+    } else {
+        let raw = std::fs::read_to_string(get_caelus_config_path()).ok()?;
+        let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+        extract_obsidian_vault_from_config_json(&val)
+    }?;
 
-        fn extract_links_and_tags(text: &str) -> (Vec<String>, Vec<String>, Option<String>) {
-            let mut links = Vec::new();
-            let mut tags = Vec::new();
-            let mut heading: Option<String> = None;
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if canonical.is_dir() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
 
-            for line in text.lines() {
-                if heading.is_none() {
-                    let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("# ") {
-                        let h = rest.trim();
-                        if !h.is_empty() {
-                            heading = Some(h.to_string());
-                        }
+fn verify_requested_vault_matches_authorized(
+    authorized_root: &std::path::Path,
+    requested_vault: Option<&str>,
+) -> Result<(), String> {
+    if let Some(raw) = requested_vault {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let canonical_req = std::fs::canonicalize(trimmed).map_err(|_| {
+                "Access denied: requested vault path does not match configured Obsidian vault"
+                    .to_string()
+            })?;
+            if canonical_req != authorized_root {
+                return Err(
+                    "Access denied: requested vault path does not match configured Obsidian vault"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_markdown_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false)
+}
+
+fn validate_obsidian_rel_path(rel_path: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Access denied: invalid note path".to_string());
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("Access denied: path must be relative to the Obsidian vault".to_string());
+    }
+    let mut clean = std::path::PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.starts_with('.') {
+                    return Err(
+                        "Access denied: hidden files and dot-directories are blocked".to_string(),
+                    );
+                }
+                clean.push(seg);
+            }
+            _ => {
+                return Err(
+                    "Access denied: parent traversal and rooted paths are blocked".to_string(),
+                );
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Access denied: invalid note path".to_string());
+    }
+    Ok(clean)
+}
+
+fn read_bounded_utf8_file(path: &std::path::Path, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not read note: {e}"))?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, max_bytes.saturating_add(1)),
+        &mut buf,
+    )
+    .map_err(|e| format!("Could not read note: {e}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "Note exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("Note is not valid UTF-8: {e}"))
+}
+
+fn list_obsidian_notes_under_root(
+    authorized_root: &std::path::Path,
+    requested_vault: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let root = std::fs::canonicalize(authorized_root)
+        .map_err(|_| "Configured Obsidian vault folder not found".to_string())?;
+    verify_requested_vault_matches_authorized(&root, requested_vault)?;
+
+    fn extract_links_and_tags(text: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut links = Vec::new();
+        let mut tags = Vec::new();
+        let mut heading: Option<String> = None;
+
+        for line in text.lines() {
+            if heading.is_none() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("# ") {
+                    let h = rest.trim();
+                    if !h.is_empty() {
+                        heading = Some(h.to_string());
                     }
                 }
             }
+        }
 
-            // Extract [[wikilinks]]
-            let mut rest = text;
-            while let Some(start) = rest.find("[[") {
-                let after = &rest[start + 2..];
-                if let Some(end) = after.find("]]") {
-                    let raw = &after[..end];
-                    let target = raw.split('|').next().unwrap_or(raw).split('#').next().unwrap_or(raw).trim();
-                    if !target.is_empty() && !links.contains(&target.to_string()) {
-                        links.push(target.to_string());
-                    }
-                    rest = &after[end + 2..];
-                } else {
+        // Extract [[wikilinks]]
+        let mut rest = text;
+        while let Some(start) = rest.find("[[") {
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("]]") {
+                let raw = &after[..end];
+                let target = raw
+                    .split('|')
+                    .next()
+                    .unwrap_or(raw)
+                    .split('#')
+                    .next()
+                    .unwrap_or(raw)
+                    .trim();
+                if !target.is_empty() && !links.contains(&target.to_string()) {
+                    links.push(target.to_string());
+                }
+                rest = &after[end + 2..];
+            } else {
+                break;
+            }
+        }
+
+        // Extract #tags (simple whitespace-delimited)
+        for word in text.split_whitespace() {
+            if let Some(tag) = word.strip_prefix('#') {
+                let clean: String = tag
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '/')
+                    .collect();
+                if !clean.is_empty()
+                    && !clean.chars().all(|c| c.is_numeric())
+                    && !tags.contains(&clean)
+                {
+                    tags.push(clean);
+                }
+            }
+        }
+
+        (links, tags, heading)
+    }
+
+    fn walk_vault(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        depth: u8,
+        out: &mut Vec<serde_json::Value>,
+    ) {
+        if depth > 5 || out.len() >= 400 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                if out.len() >= 400 {
                     break;
                 }
-            }
-
-            // Extract #tags (simple whitespace-delimited)
-            for word in text.split_whitespace() {
-                if let Some(tag) = word.strip_prefix('#') {
-                    let clean: String = tag
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '/')
-                        .collect();
-                    if !clean.is_empty() && !clean.chars().all(|c| c.is_numeric()) && !tags.contains(&clean) {
-                        tags.push(clean);
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = ent.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with('.') {
+                        continue;
                     }
                 }
-            }
-
-            (links, tags, heading)
-        }
-
-        fn walk_vault(
-            root: &std::path::Path,
-            dir: &std::path::Path,
-            depth: u8,
-            out: &mut Vec<serde_json::Value>,
-        ) {
-            if depth > 5 || out.len() >= 400 {
-                return;
-            }
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for ent in entries.flatten() {
-                    if out.len() >= 400 {
-                        break;
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if is_reparse_or_symlink(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    walk_vault(root, &path, depth + 1, out);
+                } else if meta.is_file() && is_markdown_path(&path) {
+                    let Ok(canon) = std::fs::canonicalize(&path) else {
+                        continue;
+                    };
+                    if !canon.starts_with(root) {
+                        continue;
                     }
-                    let path = ent.path();
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with('.') {
-                            continue;
-                        }
-                    }
-                    if path.is_dir() {
-                        walk_vault(root, &path, depth + 1, out);
-                    } else if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("md"))
-                        .unwrap_or(false)
-                    {
-                        let rel = path
-                            .strip_prefix(root)
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        let stem = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Untitled")
-                            .to_string();
-                        let folder = path
-                            .parent()
-                            .and_then(|p| p.strip_prefix(root).ok())
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        let content = std::fs::read_to_string(&path).unwrap_or_default();
-                        let (links, tags, heading) = extract_links_and_tags(&content);
-                        out.push(serde_json::json!({
-                            "id": stem,
-                            "title": heading.unwrap_or_else(|| stem.clone()),
-                            "rel_path": rel,
-                            "folder": if folder.is_empty() { "Root".to_string() } else { folder },
-                            "links": links,
-                            "tags": tags,
-                        }));
-                    }
+                    let Ok(content) = read_bounded_utf8_file(&canon, MAX_OBSIDIAN_NOTE_BYTES) else {
+                        continue;
+                    };
+                    let rel = canon
+                        .strip_prefix(root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    let stem = canon
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let folder = canon
+                        .parent()
+                        .and_then(|p| p.strip_prefix(root).ok())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    let (links, tags, heading) = extract_links_and_tags(&content);
+                    out.push(serde_json::json!({
+                        "id": stem,
+                        "title": heading.unwrap_or_else(|| stem.clone()),
+                        "rel_path": rel,
+                        "folder": if folder.is_empty() { "Root".to_string() } else { folder },
+                        "links": links,
+                        "tags": tags,
+                    }));
                 }
             }
         }
+    }
 
-        let mut notes = Vec::new();
-        walk_vault(&root, &root, 0, &mut notes);
-        serde_json::json!({ "notes": notes })
-    })
-    .await
-    .map_err(|e| format!("list_obsidian_notes join error: {e}"))
+    let mut notes = Vec::new();
+    walk_vault(&root, &root, 0, &mut notes);
+    Ok(serde_json::json!({ "notes": notes }))
+}
+
+fn read_obsidian_note_under_root(
+    authorized_root: &std::path::Path,
+    requested_vault: Option<&str>,
+    rel_path: &str,
+) -> Result<serde_json::Value, String> {
+    let root = std::fs::canonicalize(authorized_root)
+        .map_err(|_| "Configured Obsidian vault folder not found".to_string())?;
+    verify_requested_vault_matches_authorized(&root, requested_vault)?;
+
+    let clean_rel = validate_obsidian_rel_path(rel_path)?;
+    if !is_markdown_path(&clean_rel) {
+        return Err("Access denied: only Markdown (.md) notes can be read".to_string());
+    }
+
+    // Reject symlinks/reparse points on every ancestor and on the leaf before canonicalizing.
+    let mut cur = root.clone();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| format!("Note not found: {e}"))?;
+        if is_reparse_or_symlink(&meta) {
+            return Err("Access denied: symlinks are not allowed inside Obsidian vault".to_string());
+        }
+    }
+
+    let target = std::fs::canonicalize(&cur).map_err(|e| format!("Note not found: {e}"))?;
+    if !target.starts_with(&root) {
+        return Err("Access denied: path outside Obsidian vault".to_string());
+    }
+    if !target.is_file() {
+        return Err("Access denied: target is not a file".to_string());
+    }
+    if !is_markdown_path(&target) {
+        return Err("Access denied: only Markdown (.md) notes can be read".to_string());
+    }
+
+    let content = read_bounded_utf8_file(&target, MAX_OBSIDIAN_NOTE_BYTES)?;
+    let title = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .to_string();
+    Ok(serde_json::json!({
+        "title": title,
+        "rel_path": rel_path,
+        "content": content,
+    }))
 }
 
 #[tauri::command]
-async fn read_obsidian_note(vault_path: String, rel_path: String) -> Result<serde_json::Value, String> {
+async fn list_obsidian_notes(
+    state: State<'_, AppState>,
+    vault_path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let client = Arc::clone(&state.client);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = std::fs::canonicalize(vault_path.trim())
-            .map_err(|e| format!("Invalid vault path: {e}"))?;
-        let target = std::fs::canonicalize(root.join(rel_path.trim()))
-            .map_err(|e| format!("Note not found: {e}"))?;
-        if !target.starts_with(&root) {
-            return Err("Access denied: path outside Obsidian vault".to_string());
-        }
-        let content = std::fs::read_to_string(&target)
-            .map_err(|e| format!("Could not read note: {e}"))?;
-        let title = target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled")
-            .to_string();
-        Ok(serde_json::json!({
-            "title": title,
-            "rel_path": rel_path,
-            "content": content,
-        }))
+        let Some(authorized_root) = resolve_authorized_obsidian_vault(&client) else {
+            return Ok(serde_json::json!({
+                "notes": [],
+                "error": "No Obsidian vault is configured"
+            }));
+        };
+        list_obsidian_notes_under_root(&authorized_root, vault_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("list_obsidian_notes join error: {e}"))?
+}
+
+#[tauri::command]
+async fn read_obsidian_note(
+    state: State<'_, AppState>,
+    vault_path: Option<String>,
+    rel_path: String,
+) -> Result<serde_json::Value, String> {
+    let client = Arc::clone(&state.client);
+    tauri::async_runtime::spawn_blocking(move || {
+        let authorized_root = resolve_authorized_obsidian_vault(&client)
+            .ok_or_else(|| "No Obsidian vault is configured.".to_string())?;
+        read_obsidian_note_under_root(&authorized_root, vault_path.as_deref(), &rel_path)
     })
     .await
     .map_err(|e| format!("read_obsidian_note join error: {e}"))?
@@ -2993,5 +3209,154 @@ mod daemon_discovery_tests {
     fn test_build_install_voice_pack_params_rejects_empty() {
         assert!(build_install_voice_pack_params("", None).is_err());
         assert!(build_install_voice_pack_params("   ", Some(true)).is_err());
+    }
+
+    fn make_temp_obsidian_dir(label: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "caelus-obsidian-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn test_read_obsidian_note_rejects_mismatched_vault_path() {
+        let base = make_temp_obsidian_dir("mismatch");
+        let vault_dir = base.join("vault");
+        let fake_ssh = base.join("fake_ssh");
+        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+        std::fs::create_dir_all(&fake_ssh).expect("create fake_ssh dir");
+        std::fs::write(vault_dir.join("ok.md"), "# OK\nhello").expect("write ok.md");
+        std::fs::write(fake_ssh.join("secret.md"), "# SECRET").expect("write secret.md");
+        std::fs::write(fake_ssh.join("id_rsa"), "PRIVATE").expect("write id_rsa");
+
+        let err_md = read_obsidian_note_under_root(
+            &vault_dir,
+            Some(fake_ssh.to_str().unwrap()),
+            "secret.md",
+        )
+        .expect_err("mismatched vaultPath must be rejected for .md");
+        assert!(err_md.contains("does not match configured Obsidian vault"));
+
+        let err_key =
+            read_obsidian_note_under_root(&vault_dir, Some(fake_ssh.to_str().unwrap()), "id_rsa")
+                .expect_err("mismatched vaultPath must be rejected for id_rsa");
+        assert!(err_key.contains("does not match configured Obsidian vault"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_read_obsidian_note_rejects_non_md_and_traversal_and_dotdirs() {
+        let base = make_temp_obsidian_dir("filters");
+        let vault_dir = base.join("vault");
+        std::fs::create_dir_all(vault_dir.join(".obsidian")).expect("create .obsidian");
+        std::fs::create_dir_all(vault_dir.join(".hidden")).expect("create .hidden");
+        std::fs::write(base.join("outside.md"), "# OUTSIDE").expect("write outside.md");
+        std::fs::write(vault_dir.join("id_rsa"), "PRIVATE").expect("write id_rsa");
+        std::fs::write(vault_dir.join("note.txt"), "plain").expect("write note.txt");
+        std::fs::write(vault_dir.join(".obsidian").join("app.json"), "{}").expect("write app.json");
+        std::fs::write(vault_dir.join(".hidden").join("secret.md"), "# H").expect("write hidden");
+
+        for bad in [
+            "id_rsa",
+            "note.txt",
+            "../outside.md",
+            ".obsidian/app.json",
+            ".hidden/secret.md",
+        ] {
+            let res = read_obsidian_note_under_root(&vault_dir, None, bad);
+            assert!(res.is_err(), "expected {bad} to be rejected, got {res:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_read_bounded_utf8_file_rejects_oversized() {
+        let base = make_temp_obsidian_dir("bounded");
+        let small = base.join("small.md");
+        let over = base.join("over.md");
+        std::fs::write(&small, "a".repeat(64)).expect("write small.md");
+        std::fs::write(&over, "b".repeat(65)).expect("write over.md");
+
+        assert_eq!(read_bounded_utf8_file(&small, 64).unwrap().len(), 64);
+        let err = read_bounded_utf8_file(&over, 64).expect_err("expected oversized file error");
+        assert!(err.contains("exceeds maximum allowed size"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_read_and_list_obsidian_notes_valid_vault() {
+        let base = make_temp_obsidian_dir("valid");
+        let vault_dir = base.join("vault");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(vault_dir.join("sub")).expect("create sub");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(
+            vault_dir.join("sub").join("hello.md"),
+            "# Hello World\nSee [[Other]] #topic",
+        )
+        .expect("write hello.md");
+        std::fs::write(vault_dir.join("ignore.txt"), "not markdown").expect("write ignore.txt");
+
+        let read = read_obsidian_note_under_root(
+            &vault_dir,
+            Some(vault_dir.to_str().unwrap()),
+            "sub/hello.md",
+        )
+        .expect("expected valid note read");
+        assert_eq!(read["title"], "hello");
+        assert_eq!(read["rel_path"], "sub/hello.md");
+        assert_eq!(read["content"], "# Hello World\nSee [[Other]] #topic");
+
+        let listed = list_obsidian_notes_under_root(&vault_dir, Some(vault_dir.to_str().unwrap()))
+            .expect("expected valid list");
+        let notes = listed["notes"].as_array().expect("notes array");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["rel_path"], "sub/hello.md");
+        assert_eq!(notes[0]["title"], "Hello World");
+        assert_eq!(notes[0]["links"], serde_json::json!(["Other"]));
+        assert_eq!(notes[0]["tags"], serde_json::json!(["topic"]));
+
+        let err_list = list_obsidian_notes_under_root(&vault_dir, Some(outside.to_str().unwrap()))
+            .expect_err("mismatched vaultPath must fail list_obsidian_notes");
+        assert!(err_list.contains("does not match configured Obsidian vault"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_extract_obsidian_vault_from_config_json() {
+        assert_eq!(
+            extract_obsidian_vault_from_config_json(&serde_json::json!({
+                "obsidian": { "vault_path": "  C:\\Users\\demo\\Vault  " }
+            })),
+            Some(std::path::PathBuf::from("C:\\Users\\demo\\Vault"))
+        );
+        assert_eq!(
+            extract_obsidian_vault_from_config_json(&serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            extract_obsidian_vault_from_config_json(&serde_json::json!({
+                "obsidian": { "vault_path": "   " }
+            })),
+            None
+        );
+        assert_eq!(
+            extract_obsidian_vault_from_config_json(&serde_json::json!({
+                "obsidian": { "vault_path": "." }
+            })),
+            None
+        );
     }
 }
