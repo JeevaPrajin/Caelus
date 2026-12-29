@@ -211,7 +211,8 @@ export function GlassDropdown<T extends string>({
         closeMenu(true);
         break;
       case "Tab":
-        closeMenu(false);
+        e.preventDefault();
+        closeMenu(true);
         break;
       default:
         break;

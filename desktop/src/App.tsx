@@ -1167,6 +1167,7 @@ export default function App() {
   // Global Keyboard Shortcuts (Ctrl+Space for Companion, Ctrl+\ for Sidebar, Esc for interrupt)
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.altKey || e.getModifierState("AltGraph")) return;
       if (e.ctrlKey && e.code === "Space") {
         e.preventDefault();
@@ -1765,7 +1766,6 @@ export default function App() {
               : isGenerating ||
                   companionState === "THINKING" ||
                   companionState === "TEXT_STREAMING" ||
-                  companionState === "AUDIO_SPEAKING" ||
                   companionState === "WORKING"
                 ? "thinking"
                 : "ready"

@@ -1,6 +1,5 @@
 import React, { useMemo } from "react";
 import { parseInlineTokens, parseMarkdownBlocks } from "./markdownParser";
-import { parseMarkdownTableAt } from "../../utils/markdownTable";
 
 interface MarkdownTextProps {
   content: string;
@@ -51,122 +50,6 @@ const renderInline = (text: string, keyPrefix: string): React.ReactNode[] =>
         return <React.Fragment key={key}>{tok.text}</React.Fragment>;
     }
   });
-
-const renderParagraphWithTables = (
-  text: string,
-  keyPrefix: string,
-  compact: boolean,
-): React.ReactNode => {
-  if (!text.includes("|")) {
-    return (
-      <div key={keyPrefix} style={{ lineHeight: compact ? 1.45 : "var(--leading-reply)" }}>
-        {renderInline(text, keyPrefix)}
-      </div>
-    );
-  }
-  const lines = text.split("\n");
-  const segments: React.ReactNode[] = [];
-  let paraBuf: string[] = [];
-  let segIdx = 0;
-
-  const flushPara = () => {
-    if (paraBuf.length === 0) return;
-    const pKey = `${keyPrefix}_p_${segIdx++}`;
-    segments.push(
-      <div key={pKey} style={{ lineHeight: compact ? 1.45 : "var(--leading-reply)" }}>
-        {renderInline(paraBuf.join("\n"), pKey)}
-      </div>,
-    );
-    paraBuf = [];
-  };
-
-  let i = 0;
-  while (i < lines.length) {
-    const parsed = parseMarkdownTableAt(lines, i);
-    if (!parsed) {
-      paraBuf.push(lines[i]);
-      i += 1;
-      continue;
-    }
-    flushPara();
-    const tKey = `${keyPrefix}_tbl_${segIdx++}`;
-    const cellPad = compact ? "6px 10px" : "8px 12px";
-    segments.push(
-      <div
-        key={tKey}
-        style={{
-          width: "100%",
-          overflowX: "auto",
-          borderRadius: "var(--radius-sm)",
-          border: "1px solid var(--border-subtle)",
-          background: "var(--bg-card)",
-        }}
-      >
-        <table
-          style={{
-            width: "100%",
-            borderCollapse: "collapse",
-            fontFamily: "var(--font-ui)",
-            fontSize: compact ? "var(--text-xs)" : "var(--text-sm)",
-            lineHeight: 1.5,
-            whiteSpace: "normal",
-          }}
-        >
-          <thead>
-            <tr style={{ background: "var(--bg-card-hover)" }}>
-              {parsed.table.headers.map((header, hIdx) => (
-                <th
-                  key={`${tKey}_h_${hIdx}`}
-                  style={{
-                    padding: cellPad,
-                    textAlign: "left",
-                    fontWeight: 600,
-                    color: "var(--text-primary)",
-                    borderBottom: "1px solid var(--border-medium)",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {renderInline(header, `${tKey}_h_${hIdx}`)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {parsed.table.rows.map((row, rIdx) => (
-              <tr key={`${tKey}_r_${rIdx}`}>
-                {row.map((cell, cIdx) => (
-                  <td
-                    key={`${tKey}_r_${rIdx}_c_${cIdx}`}
-                    style={{
-                      padding: cellPad,
-                      verticalAlign: "top",
-                      color: "var(--text-primary)",
-                      borderBottom:
-                        rIdx < parsed.table.rows.length - 1
-                          ? "1px solid var(--border-subtle)"
-                          : "none",
-                    }}
-                  >
-                    {renderInline(cell, `${tKey}_r_${rIdx}_c_${cIdx}`)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>,
-    );
-    i = parsed.endIndex + 1;
-  }
-  flushPara();
-
-  if (segments.length === 1) return segments[0];
-  return (
-    <div key={keyPrefix} style={{ display: "flex", flexDirection: "column", gap: compact ? "6px" : "10px" }}>
-      {segments}
-    </div>
-  );
-};
 
 /** Safe Markdown renderer using React elements only (zero dangerouslySetInnerHTML / raw HTML). */
 export const MarkdownText: React.FC<MarkdownTextProps> = React.memo(({ content, compact = false }) => {
@@ -342,7 +225,11 @@ export const MarkdownText: React.FC<MarkdownTextProps> = React.memo(({ content, 
               </pre>
             );
           default:
-            return renderParagraphWithTables(block.text, key, compact);
+            return (
+              <div key={key} style={{ lineHeight: compact ? 1.45 : "var(--leading-reply)" }}>
+                {renderInline(block.text, key)}
+              </div>
+            );
         }
       })}
     </div>

@@ -26,7 +26,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
   {
     label: "Global Desktop",
     items: [
-      { keys: "Ctrl + Space", action: "Summon or hide the floating companion (fallback: Ctrl + Shift + C)" },
+      { keys: "Ctrl + Space", action: "Summon the floating companion & toggle its prompt pill (fallback: Ctrl + Shift + C)" },
       { keys: "Alt + Shift + C", action: "Cycle between Satura, Thena, Luna, and Orbita" },
       { keys: "Ctrl + Shift + Space", action: "Push-to-talk voice input" },
       { keys: "Ctrl + Alt + Esc", action: "Emergency abort for desktop automation" },
@@ -36,8 +36,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     label: "Companion Window",
     items: [
       { keys: "Ctrl + Tab / Alt + Right", action: "Switch companion character" },
-      { keys: "Ctrl + L", action: "Clear companion conversation" },
-      { keys: "Ctrl + Enter", action: "Toggle between compact orb and expanded cockpit" },
+      { keys: "Ctrl + L", action: "Toggle voice push-to-talk" },
+      { keys: "Ctrl + Enter", action: "Open the minimal prompt pill" },
     ],
   },
 ];

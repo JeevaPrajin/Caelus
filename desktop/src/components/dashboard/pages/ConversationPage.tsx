@@ -1680,7 +1680,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                       className={`composer-icon-btn composer-ring-btn composer-screen-btn ${screenContext ? "is-active" : ""} ${screenBusy ? "is-busy" : ""}`}
                       aria-label={screenLabel}
                       aria-pressed={Boolean(screenContext)}
-                      title="Share screen"
+                      title={screenLabel}
                       disabled={screenBusy}
                       onClick={() => void captureScreen()}
                     >
@@ -1714,7 +1714,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                         title={voiceError || voiceTranscript || voiceState}
                       >
                         <span className="composer-voice-status-label">
-                          {voiceState.charAt(0).toUpperCase() + voiceState.slice(1)}
+                          {voiceState === "idle" && voiceError
+                            ? "Error"
+                            : voiceState.charAt(0).toUpperCase() + voiceState.slice(1)}
                         </span>
                         {voiceError ? (
                           <span className="composer-voice-status-detail">{voiceError}</span>

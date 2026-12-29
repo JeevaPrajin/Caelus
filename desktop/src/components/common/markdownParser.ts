@@ -1,4 +1,10 @@
-export type TableAlign = "left" | "center" | "right" | undefined;
+import {
+  parseMarkdownTableAt,
+  parseTableAlignments,
+  type TableAlign,
+} from "../../utils/markdownTable.ts";
+
+export type { TableAlign };
 
 export type MarkdownBlock =
   | { type: "heading"; level: number; text: string }
@@ -25,54 +31,6 @@ const BQ_RE = /^\s*>\s?(.*)$/;
 const FENCE_OPEN_RE = /^\s*```([a-zA-Z0-9_+-]*)\s*$/;
 const FENCE_CLOSE_RE = /^\s*```\s*$/;
 const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
-const SEP_CELL_RE = /^:?-{2,}:?$/;
-
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let cur = "";
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
-      cur += "|";
-      i += 1;
-    } else if (trimmed[i] === "|") {
-      cells.push(cur.trim());
-      cur = "";
-    } else {
-      cur += trimmed[i];
-    }
-  }
-  cells.push(cur.trim());
-  return cells;
-}
-
-function parseTableSeparator(line: string, expectedCols: number): TableAlign[] | null {
-  if (!line.includes("|")) return null;
-  const cells = splitTableRow(line);
-  if (cells.length !== expectedCols || cells.length === 0) return null;
-  const aligns: TableAlign[] = [];
-  for (const c of cells) {
-    if (!SEP_CELL_RE.test(c)) return null;
-    const left = c.startsWith(":");
-    const right = c.endsWith(":");
-    if (left && right) aligns.push("center");
-    else if (right) aligns.push("right");
-    else if (left) aligns.push("left");
-    else aligns.push(undefined);
-  }
-  return aligns;
-}
-
-function isTableStart(lines: string[], idx: number): boolean {
-  if (idx + 1 >= lines.length) return false;
-  const headerLine = lines[idx];
-  if (!headerLine.includes("|")) return false;
-  const headers = splitTableRow(headerLine);
-  if (headers.length === 0) return false;
-  return parseTableSeparator(lines[idx + 1], headers.length) !== null;
-}
 
 /**
  * Removes a leading YAML frontmatter block (`--- ... ---`, Obsidian style)
@@ -134,25 +92,18 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
       continue;
     }
 
-    if (isTableStart(lines, i)) {
-      const headers = splitTableRow(lines[i]);
-      const aligns = parseTableSeparator(lines[i + 1], headers.length) || headers.map(() => undefined);
-      i += 2;
-      const rows: string[][] = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() !== "" &&
-        lines[i].includes("|") &&
-        !FENCE_OPEN_RE.test(lines[i]) &&
-        !HEADING_RE.test(lines[i]) &&
-        !HR_RE.test(lines[i])
-      ) {
-        const rawCells = splitTableRow(lines[i]);
-        const row = headers.map((_, colIdx) => rawCells[colIdx] ?? "");
-        rows.push(row);
-        i += 1;
-      }
-      blocks.push({ type: "table", headers, aligns, rows });
+    const parsedTable = parseMarkdownTableAt(lines, i);
+    if (parsedTable) {
+      const aligns =
+        parseTableAlignments(lines[i + 1], parsedTable.table.headers.length) ||
+        parsedTable.table.headers.map(() => undefined);
+      blocks.push({
+        type: "table",
+        headers: parsedTable.table.headers,
+        aligns,
+        rows: parsedTable.table.rows,
+      });
+      i = parsedTable.endIndex + 1;
       continue;
     }
 
@@ -202,7 +153,7 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
       lines[i].trim() !== "" &&
       !FENCE_OPEN_RE.test(lines[i]) &&
       !HEADING_RE.test(lines[i]) &&
-      !isTableStart(lines, i) &&
+      !parseMarkdownTableAt(lines, i) &&
       !UL_RE.test(lines[i]) &&
       !OL_RE.test(lines[i]) &&
       !BQ_RE.test(lines[i]) &&
