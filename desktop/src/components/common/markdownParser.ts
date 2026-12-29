@@ -24,6 +24,7 @@ const OL_RE = /^\s*(\d+)[.)]\s+(.*)$/;
 const BQ_RE = /^\s*>\s?(.*)$/;
 const FENCE_OPEN_RE = /^\s*```([a-zA-Z0-9_+-]*)\s*$/;
 const FENCE_CLOSE_RE = /^\s*```\s*$/;
+const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const SEP_CELL_RE = /^:?-{2,}:?$/;
 
 function splitTableRow(line: string): string[] {
@@ -73,9 +74,28 @@ function isTableStart(lines: string[], idx: number): boolean {
   return parseTableSeparator(lines[idx + 1], headers.length) !== null;
 }
 
+/**
+ * Removes a leading YAML frontmatter block (`--- ... ---`, Obsidian style)
+ * so note previews never show raw metadata. Only a block at the very start
+ * of the document with a closing delimiter is stripped; an unterminated
+ * block or a `---` later in the text (e.g. a horizontal rule) is left alone.
+ */
+export function stripYamlFrontmatter(input: string): string {
+  const text = (input || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  if (lines[0]?.trim() !== "---") return text;
+  for (let i = 1; i < lines.length; i += 1) {
+    const marker = lines[i].trim();
+    if (marker === "---" || marker === "...") {
+      return lines.slice(i + 1).join("\n").replace(/^\n+/, "");
+    }
+  }
+  return text;
+}
+
 /** Parses block-level Markdown into plain data objects without interpreting raw HTML. */
 export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
-  const text = (input || "").replace(/\r\n?/g, "\n");
+  const text = stripYamlFrontmatter(input || "");
   if (!text.trim()) return [];
   const lines = text.split("\n");
   const blocks: MarkdownBlock[] = [];
@@ -84,6 +104,11 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    if (HR_RE.test(line)) {
       i += 1;
       continue;
     }
@@ -119,7 +144,8 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
         lines[i].trim() !== "" &&
         lines[i].includes("|") &&
         !FENCE_OPEN_RE.test(lines[i]) &&
-        !HEADING_RE.test(lines[i])
+        !HEADING_RE.test(lines[i]) &&
+        !HR_RE.test(lines[i])
       ) {
         const rawCells = splitTableRow(lines[i]);
         const row = headers.map((_, colIdx) => rawCells[colIdx] ?? "");
@@ -179,7 +205,8 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
       !isTableStart(lines, i) &&
       !UL_RE.test(lines[i]) &&
       !OL_RE.test(lines[i]) &&
-      !BQ_RE.test(lines[i])
+      !BQ_RE.test(lines[i]) &&
+      !HR_RE.test(lines[i])
     ) {
       para.push(lines[i]);
       i += 1;
@@ -191,7 +218,7 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
 }
 
 const INLINE_RE =
-  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\([^)\s]+\))/g;
+  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(!?\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\s]+\))/g;
 
 /** Parses inline Markdown tokens while leaving raw HTML and unsafe URLs as literal text. */
 export function parseInlineTokens(text: string): InlineToken[] {
@@ -216,6 +243,12 @@ export function parseInlineTokens(text: string): InlineToken[] {
     } else if (match[4]) {
       tokens.push({ type: "italic", text: raw.slice(1, -1) });
     } else if (match[5]) {
+      // Obsidian wikilink/embed: [[Target|Alias]], [[Target#Heading]] -> display text only.
+      const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
+      const [targetPart, alias] = inner.split("|", 2);
+      const display = (alias || targetPart.split("#")[0]).trim();
+      tokens.push({ type: "text", text: display });
+    } else if (match[6]) {
       const sep = raw.indexOf("](");
       const label = raw.slice(1, sep);
       const href = raw.slice(sep + 2, -1);
