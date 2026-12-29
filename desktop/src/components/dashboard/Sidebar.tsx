@@ -57,7 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           className="collapse-btn"
           onClick={onToggleCollapse}
-          title={collapsed ? "Expand rail (Ctrl+\\)" : "Collapse rail (Ctrl+\\)"}
+          title={collapsed ? "Expand rail" : "Collapse rail"}
         >
           {collapsed ? <IconChevronsRight size={14} /> : <IconChevronsLeft size={14} />}
         </button>
@@ -94,7 +94,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             className="nav-item-btn nav-item-subtle"
             onClick={onOpenSettings}
-            title="Settings (Ctrl+,)"
+            title="Settings"
           >
             <span className="nav-glyph"><IconSettings size={15} /></span>
             {!collapsed && <span className="nav-label">Settings</span>}

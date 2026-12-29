@@ -5,6 +5,7 @@
 import React from "react";
 import { DashboardRoute } from "../Sidebar";
 import type { SettingsCategory } from "./SettingsPage";
+import { SHORTCUT_GROUPS } from "../../../utils/shortcuts";
 
 interface GuidePageProps {
   onNavigate?: (route: DashboardRoute) => void;
@@ -27,7 +28,7 @@ const GUIDE_SECTIONS: GuideCardSpec[] = [
     index: "01 · Chat",
     title: "Ask, Brainstorm & Reference Files",
     whatItDoes: "Your main space to talk with your chosen companion (Satura, Thena, Luna, or Orbita).",
-    howToUse: "Type naturally, click @ File to attach any file from your project folder, or click Voice to speak.",
+    howToUse: "Type naturally, click the paperclip icon to attach any file from your project folder, or click the waveform button to speak.",
     example: "Try asking: \"Summarize @README.md in 3 simple bullet points\"",
     route: "chat",
     ctaLabel: "Open Chat",
@@ -68,15 +69,6 @@ const GUIDE_SECTIONS: GuideCardSpec[] = [
     settingsCategory: "security",
     ctaLabel: "Open Security Settings",
   },
-];
-
-const SHORTCUTS = [
-  { keys: "Ctrl + Space", action: "Summon or hide the floating desktop companion anywhere" },
-  { keys: "Ctrl + Shift + Space", action: "Push-to-talk voice input (speak to your companion)" },
-  { keys: "Ctrl + K", action: "Open quick search & command palette" },
-  { keys: "Ctrl + Tab", action: "Switch between Satura, Thena, Luna, and Orbita (in companion)" },
-  { keys: "Ctrl + I", action: "Show or hide the System Details side panel" },
-  { keys: "Ctrl + \\", action: "Collapse or expand the left navigation rail" },
 ];
 
 export const GuidePage: React.FC<GuidePageProps> = ({ onNavigate, onOpenSettings }) => {
@@ -140,22 +132,39 @@ export const GuidePage: React.FC<GuidePageProps> = ({ onNavigate, onOpenSettings
         <h3 className="noir-card-title" style={{ fontFamily: "var(--font-display)", fontSize: "var(--text-heading)", fontWeight: 600, marginBottom: "8px" }}>
           Quick Keys
         </h3>
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-          {SHORTCUTS.map((s) => (
-            <div
-              key={s.keys}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "12px",
-                padding: "8px 0",
-                borderBottom: "1px solid var(--border-subtle)",
-                flexWrap: "wrap",
-              }}
-            >
-              <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>{s.action}</span>
-              <kbd className="search-kbd" style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-code)", padding: "4px 8px" }}>{s.keys}</kbd>
+        <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+          {SHORTCUT_GROUPS.map((group) => (
+            <div key={group.label}>
+              <div
+                style={{
+                  fontFamily: "var(--font-ui)",
+                  fontSize: "var(--text-xs)",
+                  fontWeight: 600,
+                  color: "var(--text-muted)",
+                  marginBottom: "4px",
+                }}
+              >
+                {group.label}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column" }}>
+                {group.items.map((s) => (
+                  <div
+                    key={s.keys}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "12px",
+                      padding: "8px 0",
+                      borderBottom: "1px solid var(--border-subtle)",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>{s.action}</span>
+                    <kbd className="search-kbd" style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-code)", padding: "4px 8px" }}>{s.keys}</kbd>
+                  </div>
+                ))}
+              </div>
             </div>
           ))}
         </div>

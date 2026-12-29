@@ -1,5 +1,24 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
-import { IconCheck } from "../../ui/Icons";
+import {
+  IconArrowUp,
+  IconChat,
+  IconCheck,
+  IconChevronsLeft,
+  IconCloud,
+  IconMonitor,
+  IconObservatory,
+  IconPanelLeft,
+  IconPaperclip,
+  IconPlus,
+  IconProjects,
+  IconResearch,
+  IconShieldLock,
+  IconSpark,
+  IconStop,
+  IconTasks,
+  IconTerminal,
+} from "../../ui/Icons";
+import { GlassDropdown, type GlassAccent, type GlassDropdownOption } from "../../ui/GlassDropdown";
 import { MarkdownText } from "../../common/MarkdownText";
 import { searchFilesTimeSliced } from "../../../utils/fileIndex";
 import { isClearCommand, parseSwarmInput, type SwarmTaskPayload } from "../../../utils/swarmCommand";
@@ -104,23 +123,50 @@ interface ConversationPageProps {
   daemonConnected?: boolean;
   gatewayPolicy?: string;
   onOpenModelsSettings?: () => void;
-  onOpenKnowledge?: () => void;
-  onOpenTasks?: () => void;
 }
 
-const COMPANION_OPTIONS: { id: CharacterFamily; label: string; tagline: string }[] = [
-  { id: "satura", label: "Satura", tagline: "Calm & strategic" },
-  { id: "thena", label: "Thena", tagline: "Warm & curious" },
-  { id: "luna", label: "Luna", tagline: "Reflective & deep" },
-  { id: "orbita", label: "Orbita", tagline: "Direct & pragmatic" },
+const COMPANION_OPTIONS: { id: CharacterFamily; label: string; tagline: string; accent: GlassAccent }[] = [
+  { id: "satura", label: "Satura", tagline: "Calm & strategic", accent: "cyan" },
+  { id: "thena", label: "Thena", tagline: "Warm & curious", accent: "gold" },
+  { id: "luna", label: "Luna", tagline: "Reflective & deep", accent: "violet" },
+  { id: "orbita", label: "Orbita", tagline: "Direct & pragmatic", accent: "silver" },
 ];
 
-const ROLE_OPTIONS: { id: SpecialistRoleId; label: string; hint: string }[] = [
-  { id: "companion", label: "Companion", hint: "Personal assistant" },
-  { id: "scholar", label: "Scholar", hint: "Research & KG (no shell)" },
-  { id: "architect", label: "Architect", hint: "Code, terminal & tests" },
-  { id: "advisor", label: "Advisor", hint: "Planning & delegation" },
+const ROLE_OPTIONS: { id: SpecialistRoleId; label: string; hint: string; accent: GlassAccent }[] = [
+  { id: "companion", label: "Companion", hint: "Personal assistant", accent: "cyan" },
+  { id: "scholar", label: "Scholar", hint: "Research & KG (no shell)", accent: "violet" },
+  { id: "architect", label: "Architect", hint: "Code, terminal & tests", accent: "gold" },
+  { id: "advisor", label: "Advisor", hint: "Planning & delegation", accent: "silver" },
 ];
+
+const renderRoleIcon = (role: SpecialistRoleId, size = 16) => {
+  switch (role) {
+    case "scholar":
+      return <IconResearch size={size} />;
+    case "architect":
+      return <IconTerminal size={size} />;
+    case "advisor":
+      return <IconTasks size={size} />;
+    case "companion":
+    default:
+      return <IconSpark size={size} />;
+  }
+};
+
+const renderCompanionArt = (family: CharacterFamily, size: number, isStreaming = false) => {
+  const state = isStreaming ? "TEXT_STREAMING" : "IDLE";
+  switch (family) {
+    case "thena":
+      return <ThenaCharacter size={size} state={state} isStreaming={isStreaming} />;
+    case "luna":
+      return <LunaCharacter size={size} state={state} isStreaming={isStreaming} />;
+    case "orbita":
+      return <OrbitaCharacter size={size} state={state} isStreaming={isStreaming} />;
+    case "satura":
+    default:
+      return <SaturaCharacter size={size} state={state} isStreaming={isStreaming} />;
+  }
+};
 
 const STARTER_PROMPTS = [
   "What can you help me with today?",
@@ -131,6 +177,23 @@ const STARTER_PROMPTS = [
 const getCompanionLabel = (family: CharacterFamily) =>
   COMPANION_OPTIONS.find((c) => c.id === family)?.label ||
   (family || "satura").charAt(0).toUpperCase() + (family || "satura").slice(1);
+
+const getPrivacyModeMeta = (policy: string) => {
+  const norm = (policy || "").toLowerCase();
+  if (norm === "local_only") {
+    return { label: "Local only", icon: <IconShieldLock size={13} /> };
+  }
+  if (norm === "auto_fallback") {
+    return { label: "Hybrid", icon: <IconObservatory size={13} /> };
+  }
+  if (norm === "cloud_only") {
+    return { label: "Cloud only", icon: <IconCloud size={13} /> };
+  }
+  return {
+    label: (policy || "Unknown").replace(/_/g, " "),
+    icon: <IconShieldLock size={13} />,
+  };
+};
 
 interface MessageRowProps {
   msg: ChatMessage;
@@ -422,8 +485,6 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   daemonConnected = false,
   gatewayPolicy = "local_only",
   onOpenModelsSettings,
-  onOpenKnowledge,
-  onOpenTasks,
 }) => {
   const [activeModelName, setActiveModelName] = useState<string>("");
   const [pttActive, setPttActive] = useState(false);
@@ -554,6 +615,34 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   const [inputText, setInputText] = useState("");
   const [swarmMode, setSwarmMode] = useState(false);
   const [swarmNotice, setSwarmNotice] = useState("");
+  const [historyOpen, setHistoryOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("caelus_history_panel_open");
+      if (saved === "0" || saved === "false") return false;
+      if (saved === "1" || saved === "true") return true;
+    } catch {}
+    return true;
+  });
+  const toggleHistoryPanel = useCallback(() => {
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("caelus_history_panel_open", next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onHistoryShortcut = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && (ev.key === "h" || ev.key === "H")) {
+        ev.preventDefault();
+        toggleHistoryPanel();
+      }
+    };
+    window.addEventListener("keydown", onHistoryShortcut);
+    return () => window.removeEventListener("keydown", onHistoryShortcut);
+  }, [toggleHistoryPanel]);
   const [loadingElapsed, setLoadingElapsed] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
@@ -846,253 +935,259 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     };
   }, [messages]);
 
-  const renderAvatar = (size: number, streaming = false) => {
-    const state = streaming ? "TEXT_STREAMING" : "IDLE";
-    switch (selectedFamily) {
-      case "thena":
-        return <ThenaCharacter size={size} state={state} isStreaming={streaming} />;
-      case "luna":
-        return <LunaCharacter size={size} state={state} isStreaming={streaming} />;
-      case "orbita":
-        return <OrbitaCharacter size={size} state={state} isStreaming={streaming} />;
-      case "satura":
-      default:
-        return <SaturaCharacter size={size} state={state} isStreaming={streaming} />;
-    }
-  };
+  const visibleMessages = useMemo(
+    () =>
+      hasUserMessages
+        ? messages
+        : messages.filter(
+            (m) =>
+              !(
+                m.role === "assistant" &&
+                m.id.startsWith("m_init_") &&
+                m.content.includes("is online and ready")
+              ),
+          ),
+    [hasUserMessages, messages],
+  );
+
+  const renderAvatar = (size: number, streaming = false) =>
+    renderCompanionArt(selectedFamily, size, streaming);
+
+  const roleDropdownOptions = useMemo<GlassDropdownOption<SpecialistRoleId>[]>(
+    () =>
+      ROLE_OPTIONS.map((r) => ({
+        value: r.id,
+        label: r.label,
+        description: r.hint,
+        accent: r.accent,
+        renderMedia: () => (
+          <span className="glass-dd-role-badge">{renderRoleIcon(r.id, 17)}</span>
+        ),
+      })),
+    [],
+  );
+
+  const companionDropdownOptions = useMemo<GlassDropdownOption<CharacterFamily>[]>(
+    () =>
+      COMPANION_OPTIONS.map((c) => ({
+        value: c.id,
+        label: c.label,
+        description: c.tagline,
+        accent: c.accent,
+        cosmicMedia: true,
+        showOrbitRing: true,
+        renderMedia: () => renderCompanionArt(c.id, 38, false),
+      })),
+    [],
+  );
+
+  const activeRoleMeta = ROLE_OPTIONS.find((r) => r.id === activeRole) || ROLE_OPTIONS[0];
+  const privacyMeta = getPrivacyModeMeta(gatewayPolicy);
 
   return (
     <div
       className="page-container conversation-page"
       style={{ display: "flex", flexDirection: "row", flex: 1, minHeight: 0, overflow: "hidden", padding: 0 }}
     >
-      {/* Left Chat History Sidebar */}
+      {/* Left Chat History Sidebar (closable independently of main sidebar) */}
       <aside
-        style={{
-          width: "220px",
-          minWidth: "200px",
-          borderRight: "1px solid var(--border-subtle)",
-          background: "var(--bg-sidebar)",
-          display: "flex",
-          flexDirection: "column",
-          padding: "14px 12px",
-          gap: "12px",
-        }}
+        className={`history-panel-shell ${historyOpen ? "open" : "closed"}`}
+        aria-hidden={!historyOpen}
+        aria-label="Chat history"
       >
-        <div style={{ display: "flex", gap: "6px" }}>
-          <button
-            onClick={onNewThread}
-            style={{
-              flex: 1,
-              padding: "8px 10px",
-              borderRadius: "999px",
-              border: "none",
-              background: "var(--text-primary)",
-              color: "var(--bg-deep)",
-              fontFamily: "var(--font-ui)",
-              fontSize: "var(--text-sm)",
-              fontWeight: 500,
-              cursor: "pointer",
-            }}
-          >
-            + New chat
-          </button>
-          {onNewProjectThread && (
+        <div className="history-panel-inner">
+          <div className="history-panel-header">
+            <span className="history-panel-title">
+              History ({threads.length})
+            </span>
             <button
               type="button"
-              onClick={onNewProjectThread}
-              title="Start a Project Chat bound to a folder on your PC"
-              style={{
-                border: "1px solid rgba(34, 211, 238, 0.45)",
-                background: "rgba(34, 211, 238, 0.12)",
-                color: "#67e8f9",
-                borderRadius: "999px",
-                padding: "8px 10px",
-                fontFamily: "var(--font-ui)",
-                fontSize: "var(--text-sm)",
-                fontWeight: 500,
-                cursor: "pointer",
-                whiteSpace: "nowrap",
-              }}
+              className="history-panel-toggle-btn"
+              onClick={toggleHistoryPanel}
+              aria-label="Close chat history"
+              title="Close chat history"
+              tabIndex={historyOpen ? 0 : -1}
             >
-              + Project
+              <IconChevronsLeft size={14} />
             </button>
-          )}
-        </div>
+          </div>
 
-        <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500, color: "var(--text-muted)", padding: "0 4px" }}>
-          History ({threads.length})
-        </div>
-
-        <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
-          {threads.map((t) => {
-            const isActive = t.id === activeThreadId;
-            return (
-              <div
-                key={t.id}
-                onClick={() => onSelectThread(t.id)}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "6px",
-                  padding: "9px 10px",
-                  borderRadius: "9px",
-                  cursor: "pointer",
-                  background: isActive ? "rgba(255, 255, 255, 0.08)" : "transparent",
-                  border: isActive ? "1px solid rgba(255, 255, 255, 0.14)" : "1px solid transparent",
-                }}
+          <div className="history-action-block" data-accent={activeMeta.accent}>
+            <button
+              type="button"
+              className="history-action-primary"
+              onClick={onNewThread}
+              tabIndex={historyOpen ? 0 : -1}
+            >
+              <IconPlus size={14} />
+              <span>New chat</span>
+            </button>
+            {onNewProjectThread && (
+              <button
+                type="button"
+                className="history-action-secondary"
+                onClick={onNewProjectThread}
+                title="Start a Project Chat bound to a folder on your PC"
+                tabIndex={historyOpen ? 0 : -1}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div
-                    style={{
-                      fontFamily: "var(--font-ui)",
-                      fontSize: "var(--text-sm)",
-                      fontWeight: isActive ? 500 : 400,
-                      color: "var(--text-primary)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {t.title}
+                <IconProjects size={14} />
+                <span>Open project</span>
+              </button>
+            )}
+          </div>
+
+          <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
+            {threads.map((t) => {
+              const isActive = t.id === activeThreadId;
+              return (
+                <div
+                  key={t.id}
+                  onClick={() => onSelectThread(t.id)}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "6px",
+                    padding: "9px 10px",
+                    borderRadius: "9px",
+                    cursor: "pointer",
+                    background: isActive ? "rgba(255, 255, 255, 0.08)" : "transparent",
+                    border: isActive ? "1px solid rgba(255, 255, 255, 0.14)" : "1px solid transparent",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontFamily: "var(--font-ui)",
+                        fontSize: "var(--text-sm)",
+                        fontWeight: isActive ? 500 : 400,
+                        color: "var(--text-primary)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {t.title}
+                    </div>
+                    <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", marginTop: "2px", color: t.mode === "project" ? "#67e8f9" : "var(--text-muted)" }}>
+                      {(() => {
+                        const comp = t.companion || "satura";
+                        const compLabel = comp.charAt(0).toUpperCase() + comp.slice(1);
+                        if (t.mode === "project") {
+                          const folderLabel = t.workspaceRoot
+                            ? t.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || t.workspaceRoot
+                            : "";
+                          return folderLabel ? `Project · ${folderLabel} · ${compLabel}` : `Project · ${compLabel}`;
+                        }
+                        return `${compLabel} · ${t.createdAt}`;
+                      })()}
+                    </div>
                   </div>
-                  <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", marginTop: "2px", color: t.mode === "project" ? "#67e8f9" : "var(--text-muted)" }}>
-                    {(() => {
-                      const comp = t.companion || "satura";
-                      const compLabel = comp.charAt(0).toUpperCase() + comp.slice(1);
-                      if (t.mode === "project") {
-                        const folderLabel = t.workspaceRoot
-                          ? t.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || t.workspaceRoot
-                          : "";
-                        return folderLabel ? `Project · ${folderLabel} · ${compLabel}` : `Project · ${compLabel}`;
-                      }
-                      return `${compLabel} · ${t.createdAt}`;
-                    })()}
-                  </div>
+                  {threads.length > 1 && (
+                    <button
+                      title="Delete chat"
+                      aria-label={`Delete chat ${t.title}`}
+                      tabIndex={historyOpen ? 0 : -1}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteThread(t.id);
+                      }}
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        color: "var(--text-muted)",
+                        cursor: "pointer",
+                        fontSize: "var(--text-sm)",
+                        padding: "2px 5px",
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
-                {threads.length > 1 && (
-                  <button
-                    title="Delete chat"
-                    aria-label={`Delete chat ${t.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteThread(t.id);
-                    }}
-                    style={{
-                      background: "transparent",
-                      border: "none",
-                      color: "var(--text-muted)",
-                      cursor: "pointer",
-                      fontSize: "var(--text-sm)",
-                      padding: "2px 5px",
-                    }}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       </aside>
 
       {/* Main Chat Area */}
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", height: "100%", minWidth: 0 }}>
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", height: "100%", minWidth: 0, overflow: "hidden" }}>
         {/* Companion Top Bar */}
         <div
           style={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "10px 22px",
+            flexWrap: "wrap",
+            gap: "10px",
+            padding: "10px 20px",
             borderBottom: "1px solid var(--border-subtle)",
             background: "var(--bg-canvas)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+            {!historyOpen && (
+              <button
+                type="button"
+                className="history-panel-toggle-btn glass-icon-pill"
+                onClick={toggleHistoryPanel}
+                aria-label="Open chat history"
+                title="Open chat history"
+              >
+                <IconPanelLeft size={14} />
+              </button>
+            )}
             {renderAvatar(34, isGenerating)}
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ fontFamily: "var(--font-display)", fontSize: "var(--text-heading)", fontWeight: 600, lineHeight: 1.2, color: "var(--text-primary)" }}>{activeMeta.label}</div>
               <div style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>{activeMeta.tagline}</div>
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", minWidth: 0, maxWidth: "100%" }}>
             {onOpenModelsSettings && (
               <button
                 type="button"
-                className="caelus-chip"
+                className="caelus-status-chip caelus-status-chip-interactive caelus-grad-privacy"
                 onClick={onOpenModelsSettings}
-                title="Change local/cloud model or privacy policy in Settings"
+                title={
+                  activeModelName
+                    ? `Privacy mode: ${privacyMeta.label} · Model: ${activeModelName} — click to configure`
+                    : `Privacy mode: ${privacyMeta.label} — click to configure`
+                }
               >
-                <span className={`noir-dot ${daemonConnected ? "online" : "offline"}`} />
-                <span>{activeModelName ? activeModelName : gatewayPolicy.replace("_", " ")}</span>
+                <span className="caelus-status-chip-icon" aria-hidden="true">
+                  {privacyMeta.icon}
+                </span>
+                <span>{privacyMeta.label}</span>
               </button>
             )}
             {onSelectRole && (
-              <div
-                role="group"
-                aria-label="Specialist role"
+              <GlassDropdown
+                id="role-dropdown"
+                ariaLabel="Specialist role"
                 title="Specialist Role (controls tool permissions & model routing)"
-                style={{ display: "flex", gap: "3px", background: "var(--bg-card)", padding: "4px", borderRadius: "999px", border: "1px solid var(--border-subtle)" }}
-              >
-                {ROLE_OPTIONS.map((r) => {
-                  const sel = activeRole === r.id;
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      title={r.hint}
-                      aria-pressed={sel}
-                      aria-label={`${r.label} role: ${r.hint}`}
-                      onClick={() => onSelectRole(r.id)}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: "999px",
-                        border: "none",
-                        cursor: "pointer",
-                        fontFamily: "var(--font-ui)",
-                        fontSize: "var(--text-xs)",
-                        fontWeight: 500,
-                        background: sel ? "rgba(34, 211, 238, 0.22)" : "transparent",
-                        color: sel ? "#22d3ee" : "var(--text-secondary)",
-                      }}
-                    >
-                      {r.label}
-                    </button>
-                  );
-                })}
-              </div>
+                value={activeRole}
+                options={roleDropdownOptions}
+                onChange={onSelectRole}
+                triggerLabel={activeRoleMeta.label}
+                triggerLeading={
+                  <span className="glass-dd-trigger-icon">{renderRoleIcon(activeRole, 13)}</span>
+                }
+              />
             )}
 
-            <div role="group" aria-label="Companion" style={{ display: "flex", gap: "4px", background: "var(--bg-card)", padding: "4px", borderRadius: "999px", border: "1px solid var(--border-subtle)" }}>
-              {COMPANION_OPTIONS.map((c) => {
-                const sel = selectedFamily === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    aria-pressed={sel}
-                    aria-label={`${c.label} companion: ${c.tagline}`}
-                    onClick={() => onSelectFamily(c.id)}
-                    style={{
-                      padding: "5px 12px",
-                      borderRadius: "999px",
-                      border: "none",
-                      cursor: "pointer",
-                      fontFamily: "var(--font-ui)",
-                      fontSize: "var(--text-xs)",
-                      fontWeight: 500,
-                      background: sel ? "var(--text-primary)" : "transparent",
-                      color: sel ? "var(--bg-deep)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {c.label}
-                  </button>
-                );
-              })}
-            </div>
+            <GlassDropdown
+              id="companion-dropdown"
+              ariaLabel="Companion"
+              title="Active Companion"
+              value={selectedFamily}
+              options={companionDropdownOptions}
+              onChange={onSelectFamily}
+              triggerLabel={activeMeta.label}
+              triggerLeading={<span className="glass-dd-trigger-orb" />}
+            />
           </div>
         </div>
 
@@ -1113,20 +1208,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           {isProjectMode ? (
             <>
               <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: 1 }}>
-                <span
-                  style={{
-                    fontFamily: "var(--font-ui)",
-                    fontSize: "var(--text-xs)",
-                    fontWeight: 500,
-                    padding: "2px 8px",
-                    borderRadius: "999px",
-                    border: "1px solid rgba(34, 211, 238, 0.45)",
-                    background: "rgba(34, 211, 238, 0.14)",
-                    color: "#67e8f9",
-                    flexShrink: 0,
-                  }}
-                >
-                  Project
+                <span className="caelus-status-chip caelus-status-chip-project">
+                  <span className="caelus-status-chip-icon" aria-hidden="true">
+                    <IconProjects size={12} />
+                  </span>
+                  <span>Project</span>
                 </span>
                 <span
                   className="font-mono"
@@ -1146,11 +1232,14 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               {onChangeProjectFolder && (
                 <button
                   type="button"
-                  className="caelus-chip"
+                  className="caelus-status-chip caelus-status-chip-interactive"
                   onClick={() => onChangeProjectFolder(activeThreadId)}
-                  style={{ padding: "4px 10px", fontSize: "var(--text-xs)", fontWeight: 500, flexShrink: 0 }}
+                  style={{ flexShrink: 0 }}
                 >
-                  Change folder
+                  <span className="caelus-status-chip-icon" aria-hidden="true">
+                    <IconProjects size={12} />
+                  </span>
+                  <span>Change folder</span>
                 </button>
               )}
             </>
@@ -1158,39 +1247,37 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
             <>
               <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: 1 }}>
                 <span
-                  style={{
-                    fontFamily: "var(--font-ui)",
-                    fontSize: "var(--text-xs)",
-                    fontWeight: 500,
-                    padding: "2px 8px",
-                    borderRadius: "999px",
-                    border: "1px solid var(--border-subtle)",
-                    background: "rgba(255, 255, 255, 0.05)",
-                    color: "var(--text-secondary)",
-                    flexShrink: 0,
-                  }}
+                  className="caelus-tooltip-wrap"
+                  tabIndex={0}
+                  aria-describedby="general-chat-tools-tip"
                 >
-                  General chat
+                  <span className="caelus-status-chip">
+                    <span className="caelus-status-chip-icon" aria-hidden="true">
+                      <IconChat size={12} />
+                    </span>
+                    <span>General chat</span>
+                  </span>
+                  <span
+                    id="general-chat-tools-tip"
+                    role="tooltip"
+                    className="caelus-tooltip-bubble"
+                  >
+                    Conversation &amp; web search only — project files, terminal, vault writes, browser &amp; UI tools are disabled.
+                  </span>
                 </span>
-                <span
-                  style={{
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    color: "var(--text-muted)",
-                  }}
-                >
-                  Conversation &amp; web search — project files, terminal, vault writes, browser &amp; UI tools disabled
-                </span>
+                <span className="caelus-mode-note">Limited tools</span>
               </div>
               {onNewProjectThread && (
                 <button
                   type="button"
-                  className="caelus-chip"
+                  className="caelus-status-chip caelus-status-chip-interactive"
                   onClick={onNewProjectThread}
-                  style={{ padding: "4px 10px", fontSize: "var(--text-xs)", fontWeight: 500, flexShrink: 0 }}
+                  style={{ flexShrink: 0 }}
                 >
-                  Open project folder...
+                  <span className="caelus-status-chip-icon" aria-hidden="true">
+                    <IconProjects size={12} />
+                  </span>
+                  <span>Open project folder</span>
                 </button>
               )}
             </>
@@ -1198,24 +1285,27 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
         </div>
 
         {/* Messages Stream */}
-        <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
-          <div style={{ maxWidth: "720px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "24px" }}>
+        <div style={{ flex: 1, overflowY: "auto", padding: "16px 24px", display: "flex", flexDirection: "column" }}>
+          <div
+            style={{
+              width: "100%",
+              maxWidth: "720px",
+              margin: !hasUserMessages && visibleMessages.length === 0 && !isGenerating ? "auto" : "0 auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: "24px",
+            }}
+          >
             {!hasUserMessages && (
-              <div style={{ textAlign: "center", padding: "24px 16px 12px", display: "flex", flexDirection: "column", alignItems: "center", gap: "12px" }}>
-                {renderAvatar(108, pttActive)}
-                <div className="noir-status-pill" style={{ marginBottom: 0 }}>
-                  <span className={`noir-dot ${daemonConnected ? "online" : "offline"}`} />
-                  <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}>
-                    {daemonConnected ? "Ready · Private on your PC" : `Standby · ${gatewayPolicy.replace("_", " ")}`}
-                  </span>
-                </div>
+              <div style={{ textAlign: "center", padding: "12px 12px", display: "flex", flexDirection: "column", alignItems: "center", gap: "12px" }}>
+                {renderAvatar(96, pttActive)}
                 <div style={{ fontFamily: "var(--font-display)", fontSize: "var(--text-greeting)", fontWeight: 600, lineHeight: 1.15, letterSpacing: "-0.02em", color: "var(--text-primary)" }}>
                   {getTimeGreeting()}, <em>welcome back</em>
                 </div>
-                <p style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)", maxWidth: "460px", margin: 0, lineHeight: 1.55 }}>
-                  {activeMeta.label} ({activeMeta.tagline}) is ready. Press <kbd className="search-kbd">Ctrl+Space</kbd> to summon anywhere, or hold <kbd className="search-kbd">Ctrl+Shift+Space</kbd> to speak.
+                <p style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)", maxWidth: "460px", margin: 0, lineHeight: 1.5 }}>
+                  {activeMeta.label} is ready.
                 </p>
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center", marginTop: "6px" }}>
+                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center", marginTop: "4px" }}>
                   {STARTER_PROMPTS.map((sp, i) => (
                     <button
                       key={i}
@@ -1227,33 +1317,22 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     </button>
                   ))}
                 </div>
-                {(onOpenKnowledge || onOpenTasks) && (
-                  <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
-                    {onOpenKnowledge && (
-                      <button type="button" className="noir-btn-secondary" onClick={onOpenKnowledge}>
-                        Browse Vault &amp; Memory
-                      </button>
-                    )}
-                    {onOpenTasks && (
-                      <button type="button" className="noir-btn-secondary" onClick={onOpenTasks}>
-                        Open Task Planner
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
             )}
 
-            {messages.map((msg, msgIdx) => (
-              <MessageRow
-                key={msg.id}
-                msg={msg}
-                prevCompanion={prevCompanions[msgIdx]}
-                activeLabel={activeMeta.label}
-                isCopied={copiedId === msg.id}
-                onCopy={handleCopy}
-              />
-            ))}
+            {visibleMessages.map((msg) => {
+              const msgIdx = messages.indexOf(msg);
+              return (
+                <MessageRow
+                  key={msg.id}
+                  msg={msg}
+                  prevCompanion={msgIdx >= 0 ? prevCompanions[msgIdx] : undefined}
+                  activeLabel={activeMeta.label}
+                  isCopied={copiedId === msg.id}
+                  onCopy={handleCopy}
+                />
+              );
+            })}
 
             {isGenerating && (
               <div
@@ -1523,193 +1602,171 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               ))}
             </div>
           )}
-          <div
-            style={{
-              maxWidth: "720px",
-              margin: "0 auto",
-              background: "var(--bg-card)",
-              border: "1px solid var(--border-medium)",
-              borderRadius: "16px",
-              padding: "10px 12px",
-              display: "flex",
-              alignItems: "flex-end",
-              gap: "10px",
-            }}
-          >
-            {isProjectMode && (
-              <button
-                type="button"
-                className="caelus-chip"
-                title="Attach a workspace file (@)"
-                onClick={() => {
-                  const next = inputText.endsWith(" ") || !inputText ? `${inputText}@` : `${inputText} @`;
-                  setInputText(next);
-                  setCursorPos(next.length);
-                  scheduleFocus(20);
-                }}
-                style={{ alignSelf: "center", padding: "6px 10px", fontFamily: "var(--font-ui)", fontSize: "var(--text-xs)", fontWeight: 500 }}
-              >
-                @ File
-              </button>
-            )}
-            {isProjectMode && (
-              <button
-                type="button"
-                className="caelus-chip"
-                aria-pressed={swarmMode}
-                title="Toggle parallel swarm mode (or type /swarm)"
-                onClick={() => {
-                  setSwarmMode((prev) => !prev);
-                  setSwarmNotice("");
-                }}
-                style={{
-                  alignSelf: "center",
-                  padding: "6px 10px",
-                  borderColor: swarmMode ? "rgba(34, 211, 238, 0.55)" : undefined,
-                  background: swarmMode ? "rgba(34, 211, 238, 0.14)" : undefined,
-                  color: swarmMode ? "#67e8f9" : undefined,
-                }}
-              >
-                Swarm
-              </button>
-            )}
-            <button
-              type="button"
-              className="caelus-chip"
-              title="Look at my screen (Ctrl+Alt+S)"
-              disabled={screenBusy}
-              onClick={() => void captureScreen()}
-              style={{
-                alignSelf: "center",
-                padding: "6px 10px",
-                fontFamily: "var(--font-ui)",
-                fontSize: "var(--text-xs)",
-                fontWeight: 500,
-                borderColor: screenContext ? "rgba(34, 211, 238, 0.55)" : undefined,
-                color: screenContext ? "#67e8f9" : undefined,
-              }}
-            >
-              {screenBusy ? "..." : screenContext ? "Screen ✓" : "Screen"}
-            </button>
-            <button
-              type="button"
-              className="caelus-chip"
-              title="Push-to-talk voice input (Ctrl+Shift+Space)"
-              onClick={() => void toggleVoicePtt()}
-              style={{
-                alignSelf: "center",
-                padding: "6px 10px",
-                fontFamily: "var(--font-ui)",
-                fontSize: "var(--text-xs)",
-                fontWeight: 500,
-                borderColor: pttActive ? "rgba(244, 63, 94, 0.55)" : undefined,
-                color: pttActive ? "#fda4af" : undefined,
-              }}
-            >
-              {pttActive ? "Stop Mic" : voiceState === "transcribing" ? "Transcribing..." : voiceState === "speaking" ? "Speaking..." : "Voice"}
-            </button>
-            {(voiceState !== "idle" || voiceError) && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  fontFamily: "var(--font-ui)",
-                  fontSize: "var(--text-xs)",
-                  padding: "3px 8px",
-                  borderRadius: "8px",
-                  background: voiceError ? "rgba(244, 63, 94, 0.14)" : "rgba(56, 189, 248, 0.12)",
-                  color: voiceError ? "#fda4af" : "#7dd3fc",
-                  maxWidth: "260px",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  alignSelf: "center",
-                }}
-                title={voiceError || voiceTranscript || voiceState}
-              >
-                <span style={{ fontWeight: 500 }}>{voiceState.charAt(0).toUpperCase() + voiceState.slice(1)}</span>
-                {voiceState === "listening" && (
-                  <div style={{ width: "44px", height: "5px", background: "rgba(255,255,255,0.15)", borderRadius: "3px", overflow: "hidden" }}>
-                    <div style={{ width: `${Math.round(voiceLevel * 100)}%`, height: "100%", background: "#38bdf8", transition: "width 60ms linear" }} />
+          {(() => {
+            const hasText = inputText.trim().length > 0;
+            const effectiveVoiceMode: "idle" | "listening" | "ripple" | "error" =
+              voiceState === "error"
+                ? "error"
+                : pttActive || voiceState === "listening"
+                  ? "listening"
+                  : voiceState === "thinking" ||
+                      voiceState === "speaking" ||
+                      voiceState === "transcribing"
+                    ? "ripple"
+                    : "idle";
+            const voiceLabel =
+              pttActive || voiceState === "listening"
+                ? "Stop voice input"
+                : voiceState === "transcribing"
+                  ? "Transcribing speech"
+                  : voiceState === "thinking"
+                    ? "Voice thinking"
+                    : voiceState === "speaking"
+                      ? "Voice speaking"
+                      : voiceState === "error"
+                        ? `Voice error: ${voiceError || "check microphone"}`
+                        : "Start voice input";
+            const screenLabel = screenBusy
+              ? "Capturing screen..."
+              : screenContext
+                ? "Share screen (attached)"
+                : "Share screen";
+
+            return (
+              <div className="composer-glass-bar" data-accent={activeMeta.accent}>
+                <textarea
+                  ref={textareaRef}
+                  className="composer-textarea"
+                  aria-label={`Message ${activeMeta.label}`}
+                  placeholder={
+                    isProjectMode && swarmMode
+                      ? "Swarm mode: describe a multi-part goal, or separate tasks with | for parallel workers..."
+                      : isProjectMode && activeFolderName
+                        ? `Ask or edit files in ${activeFolderName}...`
+                        : `Message ${activeMeta.label}...`
+                  }
+                  rows={1}
+                  value={inputText}
+                  onChange={(e) => {
+                    setInputText(e.target.value);
+                    setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  }}
+                  onClick={(e) => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? inputText.length)}
+                  onKeyUp={(e) => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? inputText.length)}
+                  onKeyDown={handleKeyDown}
+                />
+
+                <div className="composer-toolbar">
+                  <div className="composer-toolbar-left">
+                    {isProjectMode && (
+                      <button
+                        type="button"
+                        className="composer-icon-btn composer-ring-btn composer-file-btn"
+                        title="Attach project file (@)"
+                        aria-label="Attach project file (@)"
+                        onClick={() => {
+                          const next = inputText.endsWith(" ") || !inputText ? `${inputText}@` : `${inputText} @`;
+                          setInputText(next);
+                          setCursorPos(next.length);
+                          scheduleFocus(20);
+                        }}
+                      >
+                        <IconPaperclip size={18} />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`composer-icon-btn composer-ring-btn composer-screen-btn ${screenContext ? "is-active" : ""} ${screenBusy ? "is-busy" : ""}`}
+                      aria-label={screenLabel}
+                      aria-pressed={Boolean(screenContext)}
+                      title="Share screen"
+                      disabled={screenBusy}
+                      onClick={() => void captureScreen()}
+                    >
+                      <IconMonitor size={19} />
+                      {screenContext && <span className="composer-active-dot" aria-hidden="true" />}
+                    </button>
+
+                    {isProjectMode && (
+                      <button
+                        type="button"
+                        className={`caelus-status-chip caelus-status-chip-interactive ${swarmMode ? "caelus-status-chip-project" : ""}`}
+                        aria-pressed={swarmMode}
+                        title="Toggle parallel swarm mode (or type /swarm)"
+                        aria-label="Toggle swarm mode"
+                        onClick={() => {
+                          setSwarmMode((prev) => !prev);
+                          setSwarmNotice("");
+                        }}
+                      >
+                        Swarm
+                      </button>
+                    )}
                   </div>
-                )}
-                {voiceError ? (
-                  <span>{voiceError}</span>
-                ) : voiceTranscript && (voiceState === "thinking" || voiceState === "speaking") ? (
-                  <span>&ldquo;{voiceTranscript}&rdquo;</span>
-                ) : null}
+
+                  <div className="composer-toolbar-right">
+                    {(voiceState !== "idle" || voiceError) && (
+                      <div
+                        className={`composer-voice-status ${voiceError ? "is-error" : ""}`}
+                        role="status"
+                        aria-live="polite"
+                        title={voiceError || voiceTranscript || voiceState}
+                      >
+                        <span className="composer-voice-status-label">
+                          {voiceState.charAt(0).toUpperCase() + voiceState.slice(1)}
+                        </span>
+                        {voiceError ? (
+                          <span className="composer-voice-status-detail">{voiceError}</span>
+                        ) : voiceTranscript && (voiceState === "thinking" || voiceState === "speaking") ? (
+                          <span className="composer-voice-status-detail">&ldquo;{voiceTranscript}&rdquo;</span>
+                        ) : null}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`composer-icon-btn composer-ring-btn composer-waveform-btn is-${effectiveVoiceMode}`}
+                      style={{ "--voice-level": String(voiceLevel) } as React.CSSProperties}
+                      aria-label={voiceLabel}
+                      aria-pressed={pttActive}
+                      title={voiceLabel}
+                      onClick={() => void toggleVoicePtt()}
+                    >
+                      <span className="composer-waveform" aria-hidden="true">
+                        <span className="composer-waveform-bar bar-1" />
+                        <span className="composer-waveform-bar bar-2" />
+                        <span className="composer-waveform-bar bar-3" />
+                        <span className="composer-waveform-bar bar-4" />
+                      </span>
+                    </button>
+
+                    {isGenerating ? (
+                      <button
+                        type="button"
+                        className="composer-icon-btn composer-stop-btn"
+                        aria-label="Stop response"
+                        title="Stop response"
+                        onClick={onInterruptStream}
+                      >
+                        <IconStop size={14} />
+                      </button>
+                    ) : hasText ? (
+                      <button
+                        type="button"
+                        className="composer-icon-btn composer-send-btn"
+                        aria-label="Send message"
+                        title="Send message"
+                        onClick={() => handleSubmit()}
+                      >
+                        <IconArrowUp size={18} />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
               </div>
-            )}
-            <textarea
-              ref={textareaRef}
-              aria-label={`Message ${activeMeta.label}`}
-              placeholder={
-                isProjectMode && swarmMode
-                  ? "Swarm mode: describe a multi-part goal, or separate tasks with | for parallel workers..."
-                  : isProjectMode && activeFolderName
-                    ? `Ask or edit files in ${activeFolderName}...`
-                    : `Message ${activeMeta.label}...`
-              }
-              rows={1}
-              value={inputText}
-              onChange={(e) => {
-                setInputText(e.target.value);
-                setCursorPos(e.target.selectionStart ?? e.target.value.length);
-              }}
-              onClick={(e) => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? inputText.length)}
-              onKeyUp={(e) => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? inputText.length)}
-              onKeyDown={handleKeyDown}
-              style={{
-                flex: 1,
-                background: "transparent",
-                border: "none",
-                outline: "none",
-                color: "var(--text-primary)",
-                fontSize: "var(--text-sm)",
-                lineHeight: 1.5,
-                resize: "none",
-                fontFamily: "var(--font-ui)",
-                padding: "6px 4px",
-              }}
-            />
-            {isGenerating ? (
-              <button
-                onClick={onInterruptStream}
-                style={{
-                  padding: "8px 14px",
-                  borderRadius: "9px",
-                  border: "1px solid rgba(244, 63, 94, 0.45)",
-                  background: "rgba(244, 63, 94, 0.16)",
-                  color: "#ffe4e6",
-                  fontFamily: "var(--font-ui)",
-                  fontSize: "var(--text-sm)",
-                  fontWeight: 500,
-                  cursor: "pointer",
-                }}
-              >
-                Stop
-              </button>
-            ) : (
-              <button
-                disabled={!inputText.trim()}
-                onClick={() => handleSubmit()}
-                style={{
-                  padding: "8px 18px",
-                  borderRadius: "999px",
-                  border: "none",
-                  background: inputText.trim() ? "var(--text-primary)" : "var(--bg-card-hover)",
-                  color: inputText.trim() ? "var(--bg-deep)" : "var(--text-muted)",
-                  fontFamily: "var(--font-ui)",
-                  fontSize: "var(--text-sm)",
-                  fontWeight: 500,
-                  cursor: inputText.trim() ? "pointer" : "default",
-                }}
-              >
-                Send
-              </button>
-            )}
-          </div>
+            );
+          })()}
         </div>
       </div>
     </div>

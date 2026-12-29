@@ -205,3 +205,72 @@ body.companion-mode {
 .font-mono {
   font-family: var(--font-mono) !important;
 }
+
+/* Shared space-themed character accent tokens (used by GlassDropdown, Header, History & CompanionWindow) */
+[data-accent="cyan"] {
+  --dd-accent: #22d3ee;
+  --dd-accent-border: rgba(34, 211, 238, 0.58);
+  --dd-accent-glow: rgba(34, 211, 238, 0.24);
+  --dd-accent-soft: rgba(34, 211, 238, 0.09);
+  --dd-orb-hi: #a5f3fc;
+  --dd-orb-mid: #22d3ee;
+  --dd-orb-lo: #0e7490;
+}
+
+[data-accent="gold"] {
+  --dd-accent: #f5c542;
+  --dd-accent-border: rgba(245, 197, 66, 0.58);
+  --dd-accent-glow: rgba(245, 197, 66, 0.24);
+  --dd-accent-soft: rgba(245, 197, 66, 0.09);
+  --dd-orb-hi: #fef08a;
+  --dd-orb-mid: #f5c542;
+  --dd-orb-lo: #a16207;
+}
+
+[data-accent="violet"] {
+  --dd-accent: #a78bfa;
+  --dd-accent-border: rgba(167, 139, 250, 0.58);
+  --dd-accent-glow: rgba(167, 139, 250, 0.26);
+  --dd-accent-soft: rgba(167, 139, 250, 0.10);
+  --dd-orb-hi: #ddd6fe;
+  --dd-orb-mid: #a78bfa;
+  --dd-orb-lo: #5b21b6;
+}
+
+[data-accent="silver"] {
+  --dd-accent: #cbd5e1;
+  --dd-accent-border: rgba(203, 213, 225, 0.55);
+  --dd-accent-glow: rgba(203, 213, 225, 0.22);
+  --dd-accent-soft: rgba(203, 213, 225, 0.08);
+  --dd-orb-hi: #f8fafc;
+  --dd-orb-mid: #cbd5e1;
+  --dd-orb-lo: #475569;
+}
+
+:root[data-theme="light"] [data-accent="cyan"] {
+  --dd-accent: #0891b2;
+  --dd-accent-border: rgba(8, 145, 178, 0.52);
+  --dd-accent-glow: rgba(8, 145, 178, 0.18);
+  --dd-accent-soft: rgba(8, 145, 178, 0.08);
+}
+
+:root[data-theme="light"] [data-accent="gold"] {
+  --dd-accent: #b45309;
+  --dd-accent-border: rgba(180, 83, 9, 0.48);
+  --dd-accent-glow: rgba(180, 83, 9, 0.16);
+  --dd-accent-soft: rgba(180, 83, 9, 0.08);
+}
+
+:root[data-theme="light"] [data-accent="violet"] {
+  --dd-accent: #7c3aed;
+  --dd-accent-border: rgba(124, 58, 237, 0.48);
+  --dd-accent-glow: rgba(124, 58, 237, 0.16);
+  --dd-accent-soft: rgba(124, 58, 237, 0.08);
+}
+
+:root[data-theme="light"] [data-accent="silver"] {
+  --dd-accent: #475569;
+  --dd-accent-border: rgba(71, 85, 105, 0.45);
+  --dd-accent-glow: rgba(71, 85, 105, 0.14);
+  --dd-accent-soft: rgba(71, 85, 105, 0.08);
+}

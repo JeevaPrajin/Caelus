@@ -15,6 +15,7 @@ import {
   ThenaCharacter,
 } from "../../characters/CelestialCharacters";
 import { IconSearch } from "../../ui/Icons";
+import { SHORTCUT_GROUPS } from "../../../utils/shortcuts";
 import {
   FALLBACK_VOICE_PACKS,
   TTS_PROVIDER_IDS,
@@ -66,7 +67,7 @@ interface SettingsPageProps {
 }
 
 const CATEGORIES: Array<{ id: SettingsCategory; label: string; keywords: string }> = [
-  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault voice tts piper cosyvoice whisper download pack install kokoro desktop instant control privacy" },
+  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey shortcut keyboard workspace vault voice tts piper cosyvoice whisper download pack install kokoro desktop instant control privacy" },
   { id: "models", label: "Models & Hardware", keywords: "ollama local cloud openrouter gemini vram gpu ram policy" },
   { id: "agents", label: "Agents & Permissions", keywords: "role scholar architect advisor companion subagent rbac" },
   { id: "mcp", label: "External Tools (MCP)", keywords: "mcp server stdio sandbox tools" },
@@ -1371,6 +1372,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </button>
                   </div>
                   {tgStatus && <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>{tgStatus}</div>}
+                </div>
+              </div>
+
+              <div className="card-cockpit setting-group-card">
+                <div className="card-header">
+                  <span className="card-badge">Keyboard Shortcuts</span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+                  {SHORTCUT_GROUPS.map((group) => (
+                    <div key={group.label}>
+                      <div
+                        style={{
+                          fontFamily: "var(--font-ui)",
+                          fontSize: "var(--text-xs)",
+                          fontWeight: 600,
+                          color: "var(--text-muted)",
+                          marginBottom: "4px",
+                        }}
+                      >
+                        {group.label}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column" }}>
+                        {group.items.map((s) => (
+                          <div key={s.keys} className="setting-control-row" style={{ padding: "7px 0" }}>
+                            <span style={{ fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                              {s.action}
+                            </span>
+                            <kbd className="search-kbd" style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-code)", padding: "3px 8px" }}>
+                              {s.keys}
+                            </kbd>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
